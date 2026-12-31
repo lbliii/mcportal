@@ -75,7 +75,7 @@
   <p class="muted" id="usageSummary">Usage on this server instance since it started.</p>
   <div class="wrap"><table><thead><tr><th>Heaviest today</th><th>Units</th></tr></thead><tbody id="usageUsers"></tbody></table></div>
   <p class="muted">Tool calls, busiest first:</p>
-  <div class="wrap"><table><thead><tr><th>Tool</th><th>Calls</th><th>Failed</th><th>Avg ms</th><th>Max ms</th><th>Errors</th></tr></thead><tbody id="usageTools"></tbody></table></div>
+  <div class="wrap"><table><thead><tr><th>Tool</th><th>Calls</th><th>Failed</th><th>Avg ms</th><th>p50 ms</th><th>p95 ms</th><th>Max ms</th><th>Errors</th></tr></thead><tbody id="usageTools"></tbody></table></div>
 
   <h2>Audit log</h2>
   <div class="wrap"><table><thead><tr><th>When</th><th>Action</th><th>Target</th><th>By</th><th>Detail</th></tr></thead><tbody id="audit"></tbody></table></div>
@@ -185,9 +185,18 @@
   /** @param {AdminUsage} usage */
   function renderUsage(usage) {
     const b = usage.budget;
-    $('usageSummary').textContent = b
-      ? `Today: ${b.global.used} of ${b.limits.globalPerDay} units for everyone (resets ${when(Date.parse(b.global.resetsAt))}); ${b.limits.perDay} per account, ${b.limits.perMinute} per minute. Counts are for this server instance since ${usage.tools ? when(Date.parse(usage.tools.since)) : 'it started'}.`
-      : 'No usage budget on this server.';
+    const c = usage.cache;
+    const u = usage.users;
+    const parts = [];
+    if (u) parts.push(`Users: ${u.active} active / ${u.total} total (${u.invited} pending invites).`);
+    if (c) {
+      const pct = Math.round(c.hitRate * 1000) / 10;
+      parts.push(`Fetch cache: ${pct}% hit rate (${c.hits} hits, ${c.misses} misses), upstream fetch p50 ${c.fetchLatency.p50Ms}ms / p95 ${c.fetchLatency.p95Ms}ms.`);
+    }
+    if (b) {
+      parts.push(`Budget today: ${b.global.used} of ${b.limits.globalPerDay} units (resets ${when(Date.parse(b.global.resetsAt))}); ${b.limits.perDay} per account, ${b.limits.perMinute} per minute.`);
+    }
+    $('usageSummary').textContent = parts.length ? parts.join(' ') : 'No usage data yet.';
     const users = b ? b.today : [];
     $('usageUsers').replaceChildren(...(users.length ? users.map((u) => el('tr', null, el('td', null, u.login ? `@${u.login}` : el('code', null, u.userId)), el('td', null, String(u.used))))
       : [el('tr', null, el('td', { colspan: '2', class: 'empty' }, 'No usage today.'))]));
@@ -195,8 +204,8 @@
     $('usageTools').replaceChildren(...(tools.length ? tools.map((t) => {
       const failed = t.calls - (t.outcomes.ok || 0);
       const codes = Object.entries(t.codes).sort((x, y) => y[1] - x[1]).map(([code, n]) => `${code} ×${n}`).join(', ');
-      return el('tr', null, el('td', null, el('code', null, t.tool)), el('td', null, String(t.calls)), el('td', null, String(failed)), el('td', null, String(t.avgMs)), el('td', null, String(t.maxMs)), el('td', { class: 'muted' }, codes));
-    }) : [el('tr', null, el('td', { colspan: '6', class: 'empty' }, 'No tool calls yet.'))]));
+      return el('tr', null, el('td', null, el('code', null, t.tool)), el('td', null, String(t.calls)), el('td', null, String(failed)), el('td', null, String(t.avgMs)), el('td', null, String(t.p50Ms)), el('td', null, String(t.p95Ms)), el('td', null, String(t.maxMs)), el('td', { class: 'muted' }, codes));
+    }) : [el('tr', null, el('td', { colspan: '8', class: 'empty' }, 'No tool calls yet.'))]));
   }
 
   // The catches below cast to Error: api() throws Errors, and fetch/JSON/DOM failures are Errors (TypeError, SyntaxError) too.

@@ -1,5 +1,6 @@
 /** Whole JSON documents (OAuth, accounts, public profiles) as rows of mcportal_kv. */
-import type { DocumentPersistence } from '../lib/document.ts';
+import type { DocumentPersistence, WriteFence } from '../lib/document.ts';
+import { AppError } from '../lib/errors.ts';
 import { transaction, type Queryable } from './schema.ts';
 
 const SELECT = `SELECT value FROM mcportal_kv WHERE key = $1`;
@@ -16,9 +17,18 @@ export function pgAuthPersistence(db: Queryable, key = 'auth'): DocumentPersiste
     async write(json: string) {
       await db.query(UPSERT, [key, json]);
     },
-    transact(change) {
+    transact(change, fence?: WriteFence) {
       return transaction(db, async (tx) => {
         await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`kv:${key}`]);
+        if (fence) {
+          // Hold a share lock until commit: another instance cannot take the lease over
+          // between this check and the write.
+          const held = await tx.query(
+            `SELECT 1 FROM mcportal_leases WHERE name = $1 AND owner = $2 AND token = $3 AND expires_at > $4 FOR SHARE`,
+            [fence.name, fence.owner, fence.token, new Date(fence.now()).toISOString()],
+          );
+          if (!held.rows.length) throw new AppError('conflict', 'The watch worker lost its lease');
+        }
         const { json, result } = change(await read(tx));
         if (json !== undefined) await tx.query(UPSERT, [key, json]);
         return result;

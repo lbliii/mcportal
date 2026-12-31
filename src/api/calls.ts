@@ -76,7 +76,7 @@ async function runCall(call: unknown, ctx: ToolContext, methods: Record<string, 
   const decision = authorize(ctx.actor ?? localActor(ctx.userId), method.access, { ownerId: ctx.userId });
   if (!decision.ok) return done(failure(id, 'forbidden', decision.reason), 'denied');
   if (ctx.budget) {
-    const verdict = ctx.budget.take(ctx.userId, method.cost ?? 1);
+    const verdict = await ctx.budget.take(ctx.userId, method.cost ?? 1);
     if (!verdict.ok) return done(failure(id, 'rate_limited', budgetMessage(verdict), { scope: verdict.scope, retryAfterSeconds: verdict.retryAfterSeconds }), 'limited');
   }
   try {

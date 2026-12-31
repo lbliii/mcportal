@@ -3,7 +3,7 @@ import { AppError } from './lib/errors.ts';
 import { assertPublicUrl } from './lib/safe-fetch.ts';
 import { REPO_PATTERN } from './adapters/github.ts';
 export interface WatchedEvent { id: string; title: string; url: string; startsAt: string; timezone: string; allDay?: boolean; venue: string; city: string; status: 'scheduled' | 'cancelled' | 'postponed' | 'rescheduled'; provider: 'calendar' | 'ticketmaster'; updatedAt: string }
-export interface Watch { id: string; kind: 'page' | 'releases' | 'calendar' | 'artist'; title: string; url?: string; repo?: string; artistId?: string; city?: string; country?: string; timezone: string; paused: boolean; addedAt: string; nextCheck: string; lastAttempt?: string; lastSuccess?: string; failures: number; error?: string; warning?: string; baseline?: { text: string; fetchedAt: string; digest: string }; events: WatchedEvent[]; lease?: { token: string; until: string } }
+export interface Watch { id: string; kind: 'page' | 'releases' | 'calendar' | 'artist'; title: string; url?: string; repo?: string; artistId?: string; city?: string; country?: string; timezone: string; paused: boolean; addedAt: string; nextCheck: string; lastAttempt?: string; lastSuccess?: string; failures: number; error?: string; warning?: string; baseline?: { text: string; fetchedAt: string; digest: string }; events: WatchedEvent[]; lease?: { token: string; until: string; worker?: string } }
 export interface WatchFinding { id: string; watchId: string; kind: 'change' | 'availability' | 'event'; title: string; url?: string; at: string; dedup: string; read: boolean; beforeAt?: string; afterAt?: string; diff?: Array<{ kind: 'same' | 'added' | 'removed'; text: string }>; event?: WatchedEvent }
 export interface WatchState { watches: Watch[]; inbox: WatchFinding[] }
 export const WATCH_LIMITS = { watches: 20, inbox: 40, baseline: 24000, diff: 12000, events: 100, retentionDays: 30, checkMs: 6 * 3600000 };
@@ -26,7 +26,7 @@ function validWatch(w: Watch): Watch {
   if (w.error) r.error = text(w.error,500,'error');
   if (w.warning) r.warning = text(w.warning,500,'warning');
   if (w.baseline) r.baseline = { text: text(w.baseline.text,WATCH_LIMITS.baseline,'baseline'), fetchedAt: watchDate(w.baseline.fetchedAt), digest: text(w.baseline.digest,64,'digest') };
-  if (w.lease) r.lease = { token: text(w.lease.token,100,'lease'), until: watchDate(w.lease.until) };
+  if (w.lease) r.lease = { token: text(w.lease.token,100,'lease'), until: watchDate(w.lease.until), ...(w.lease.worker ? { worker: text(w.lease.worker,100,'worker') } : {}) };
   return r;
 }
 export function validateWatchState(raw: Partial<WatchState>): WatchState {

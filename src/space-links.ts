@@ -11,7 +11,7 @@
  * A handle that doesn't exist, is suspended, or blocks you looks the same: nobody here.
  */
 import { createHash } from 'node:crypto';
-import { RateLimiter } from './lib/rate-limit.ts';
+import { RateLimiter, type RateLimiterFactory, type RateLimitStore } from './lib/rate-limit.ts';
 import { publicSpacePage, publicSpaceFeed, previewMeta } from './spaces.ts';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Accounts } from './accounts.ts';
@@ -41,16 +41,17 @@ export interface SpaceLinkDeps {
   log?: Logger | undefined;
   trustProxy?: boolean | undefined;
   now?: (() => number) | undefined;
+  rateLimiterFactory?: RateLimiterFactory | undefined;
 }
 
 export class SpaceLinks {
   private deps: SpaceLinkDeps;
-  private limits: RateLimiter;
+  private limits: RateLimitStore;
   private cache = new Map<string, { signature: string; at: number; page: string; feed: string }>();
 
   constructor(deps: SpaceLinkDeps) {
     this.deps = deps;
-    this.limits = new RateLimiter(120, 60_000, deps.now);
+    this.limits = deps.rateLimiterFactory ? deps.rateLimiterFactory('space:links', 120, 60_000) : new RateLimiter(120, 60_000, deps.now);
   }
 
   /** Returns true if it handled the request. */
@@ -63,7 +64,7 @@ export class SpaceLinks {
     const handle = match[1]!;
     const hops = this.deps.trustProxy ? String(req.headers['x-forwarded-for'] ?? '').split(',').map((s) => s.trim()).filter(Boolean) : [];
     const ip = hops.at(-1) || req.socket.remoteAddress || 'unknown';
-    if (!this.limits.take(ip)) { sendHtml(res, 429, page('Slow down', '<p>Try again in a minute.</p>'), { ...HEADERS, 'retry-after': '60' }); return true; }
+    if (!(await this.limits.take(ip))) { sendHtml(res, 429, page('Slow down', '<p>Try again in a minute.</p>'), { ...HEADERS, 'retry-after': '60' }); return true; }
     const owner = await this.deps.publicProfiles.byHandle(handle);
     if (!owner || this.deps.accounts.actor(owner.profile.accountId).status !== 'active') return this.nobody(res, handle), true;
 

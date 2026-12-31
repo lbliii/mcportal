@@ -1,9 +1,11 @@
 /**
- * In-memory TTL cache with a total size budget. Each source declares a
- * freshness policy (seconds); entries are also evicted oldest-first once the
- * approximate byte budget or entry count is exceeded, so agent-chosen URLs
- * can't grow memory without bound.
+ * In-memory TTL cache with a total size budget and operational metrics (hit rate
+ * and upstream fetch latency p50/p95). Each source declares a freshness window;
+ * force=true bypasses the cache. Concurrent requests for the same key share one
+ * outbound fetch.
  */
+import { LatencyWindow, type LatencySummary } from './metrics.ts';
+
 interface Entry {
   value: unknown;
   storedAt: number;
@@ -17,15 +19,37 @@ export interface Cached<T> {
   fetchedAt: string;
 }
 
+export interface CacheStats {
+  hits: number;
+  misses: number;
+  coalesced: number;
+  hitRate: number;
+  entries: number;
+  bytes: number;
+  maxBytes: number;
+  fetchLatency: LatencySummary;
+}
+
+export interface CacheOptions {
+  maxEntries?: number;
+  /** Approximate memory ceiling across all cached values. Defaults to 48 MB. */
+  maxBytes?: number;
+  now?: () => number;
+}
+
 export class TtlCache {
   private entries = new Map<string, Entry>();
   private inflight = new Map<string, Promise<unknown>>();
+  private maxEntries: number;
+  private maxBytes: number;
   private bytes = 0;
-  maxEntries: number;
-  maxBytes: number;
-  now: () => number;
+  private now: () => number;
+  private hits = 0;
+  private misses = 0;
+  private coalesced = 0;
+  private fetchLatency = new LatencyWindow(1000);
 
-  constructor(options: { maxEntries?: number; maxBytes?: number; now?: () => number } = {}) {
+  constructor(options: CacheOptions = {}) {
     this.maxEntries = options.maxEntries ?? 500;
     this.maxBytes = options.maxBytes ?? 48 * 1024 * 1024;
     this.now = options.now ?? Date.now;
@@ -33,6 +57,20 @@ export class TtlCache {
 
   get size(): { entries: number; bytes: number } {
     return { entries: this.entries.size, bytes: this.bytes };
+  }
+
+  stats(): CacheStats {
+    const lookups = this.hits + this.misses;
+    return {
+      hits: this.hits,
+      misses: this.misses,
+      coalesced: this.coalesced,
+      hitRate: lookups > 0 ? Math.round((this.hits / lookups) * 1000) / 1000 : 0,
+      entries: this.entries.size,
+      bytes: this.bytes,
+      maxBytes: this.maxBytes,
+      fetchLatency: this.fetchLatency.summary(),
+    };
   }
 
   /** Inspect a fresh value without fetching, extending its TTL or changing eviction order. */
@@ -45,20 +83,31 @@ export class TtlCache {
   async get<T>(key: string, ttlSeconds: number, load: () => Promise<T>, force = false): Promise<Cached<T>> {
     const hit = this.entries.get(key);
     if (!force && hit && hit.expiresAt > this.now()) {
+      this.hits++;
       return { value: hit.value as T, cached: true, fetchedAt: new Date(hit.storedAt).toISOString() };
     }
     let pending = this.inflight.get(key) as Promise<T> | undefined;
-    if (!pending) {
-      pending = load();
+    const isLeader = !pending;
+    if (isLeader) {
+      this.misses++;
+      const started = this.now();
+      pending = load().then((value) => {
+        this.fetchLatency.record(this.now() - started);
+        return value;
+      });
       this.inflight.set(key, pending);
+    } else {
+      this.coalesced++;
     }
     try {
-      const value = await pending;
+      const value = await pending!;
       const storedAt = this.now();
-      this.set(key, { value, storedAt, expiresAt: storedAt + ttlSeconds * 1000, bytes: 2 * JSON.stringify(value ?? null).length });
+      if (isLeader) {
+        this.set(key, { value, storedAt, expiresAt: storedAt + ttlSeconds * 1000, bytes: 2 * JSON.stringify(value ?? null).length });
+      }
       return { value, cached: false, fetchedAt: new Date(storedAt).toISOString() };
     } finally {
-      this.inflight.delete(key);
+      if (isLeader) this.inflight.delete(key);
     }
   }
 

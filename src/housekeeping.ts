@@ -12,6 +12,7 @@ import type { HandoffStore } from './handoffs.ts';
 import { errorMessage } from './lib/errors.ts';
 import type { Logger } from './lib/log.ts';
 import type { Social } from './social.ts';
+import type { BudgetStore } from './lib/budget.ts';
 
 export interface HousekeepingTask {
   name: string;
@@ -27,6 +28,7 @@ export function retentionTasks(s: {
   social?: Pick<Social, 'purgeReports'> | undefined;
   accounts?: Pick<Accounts, 'prune'> | undefined;
   oauth?: Pick<OAuthServer, 'pruneStored'> | undefined;
+  budget?: BudgetStore | undefined;
 }): HousekeepingTask[] {
   const tasks: Array<HousekeepingTask | false | undefined> = [
     s.experiences && { name: 'watches', run: () => s.experiences!.purgeExpired() },
@@ -35,6 +37,7 @@ export function retentionTasks(s: {
     s.social && { name: 'reports', run: () => s.social!.purgeReports() },
     s.accounts && { name: 'accounts', run: () => s.accounts!.prune() },
     s.oauth && { name: 'signins', run: () => s.oauth!.pruneStored() },
+    s.budget?.prune && { name: 'budgets', run: () => s.budget!.prune!() },
   ];
   return tasks.filter((t): t is HousekeepingTask => Boolean(t));
 }

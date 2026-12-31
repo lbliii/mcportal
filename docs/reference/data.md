@@ -71,6 +71,10 @@ With `DATABASE_URL` set, the HTTP server stores everything in Postgres ([`src/db
 | `mcportal_reports` | Reports and their status |
 | `mcportal_intros`, `mcportal_joins` | One-time Space-link follow suggestions and join notes |
 | `mcportal_kv` | Documents under fixed keys: `auth` (sign-in tokens and app registrations), `accounts` (accounts, invites, audit log), `public-profiles`, `collections`, `reading-experiences` |
+| `mcportal_oauth_pending` | Pending sign-ins and single-use authorization codes, keyed by hashes, with an expiry |
+| `mcportal_budget_windows` | Shared usage counters, with an expiry; the `mcportal_charge_budget` function charges all windows atomically |
+| `mcportal_rate_limits` | Shared rate-limit counters, keyed by hashes, with an expiry |
+| `mcportal_leases` | Background worker leases, with an owner, a token for each acquisition and an expiry |
 | `mcportal_meta` | The schema version |
 
 ## Retention

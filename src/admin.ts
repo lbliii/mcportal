@@ -25,7 +25,8 @@ import type { Accounts } from './accounts.ts';
 import type { PublicProfiles } from './public-profiles.ts';
 import type { Social } from './social.ts';
 import type { OAuthServer } from './auth/oauth.ts';
-import type { UsageBudget } from './lib/budget.ts';
+import type { BudgetStore } from './lib/budget.ts';
+import type { TtlCache } from './lib/cache.ts';
 import type { ToolMetrics } from './lib/metrics.ts';
 import { httpStatus, isAppError, type ErrorCode } from './lib/errors.ts';
 import { escapeHtml, readJson, redirect, sameOrigin, sendHtml, sendJson, sendJsonError } from './lib/web.ts';
@@ -60,10 +61,11 @@ export class AdminPanel {
   private publicUrl: string;
   private social: Social | undefined;
   private profiles: PublicProfiles | undefined;
-  private budget: UsageBudget | undefined;
+  private budget: BudgetStore | undefined;
   private metrics: ToolMetrics | undefined;
+  private cache: TtlCache | undefined;
 
-  constructor(accounts: Accounts, oauth: OAuthServer, publicUrl: string, now: () => number = Date.now, options: { social?: Social | undefined; profiles?: PublicProfiles | undefined; budget?: UsageBudget | undefined; metrics?: ToolMetrics | undefined } = {}) {
+  constructor(accounts: Accounts, oauth: OAuthServer, publicUrl: string, now: () => number = Date.now, options: { social?: Social | undefined; profiles?: PublicProfiles | undefined; budget?: BudgetStore | undefined; metrics?: ToolMetrics | undefined; cache?: TtlCache | undefined } = {}) {
     this.accounts = accounts;
     this.oauth = oauth;
     this.publicUrl = publicUrl;
@@ -71,13 +73,20 @@ export class AdminPanel {
     this.profiles = options.profiles;
     this.budget = options.budget;
     this.metrics = options.metrics;
+    this.cache = options.cache;
     this.sessions = new PageSessions('admin', { publicUrl, ttlMs: SESSION_MS, max: MAX_SESSIONS, now });
   }
 
-  /** Usage on this instance: the budget (heaviest accounts today, by login) and per-tool counters. */
-  private usageView(): unknown {
-    const budget = this.budget?.snapshot();
+  /** Operational usage & metrics: shared budget, user counts, cache hit rate/fetch latency, and per-tool latency. */
+  private async usageView(listed?: Awaited<ReturnType<Accounts['list']>>): Promise<unknown> {
+    const budget = this.budget ? await this.budget.snapshot() : undefined;
+    const { accounts, invites } = listed ?? (await this.accounts.list());
+    const active = accounts.filter((a) => a.status === 'active').length;
+    const suspended = accounts.filter((a) => a.status === 'suspended').length;
+    const pendingInvites = invites.filter((i) => !i.acceptedAt).length;
     return {
+      users: { total: accounts.length, active, suspended, invited: pendingInvites },
+      cache: this.cache?.stats(),
       budget: budget && { ...budget, today: budget.today.map((u) => ({ ...u, login: this.accounts.actor(u.userId).login ?? null })) },
       tools: this.metrics?.snapshot(),
     };
@@ -201,8 +210,15 @@ export class AdminPanel {
 
     if (route === '/admin/api/state' && req.method === 'GET') {
       await this.accounts.load(true);
-      const { accounts, invites } = await this.accounts.list();
-      sendJson(res, 200, { me: { login: current.session.login, accountId: current.session.accountId }, csrf: current.session.csrf, accounts, invites, audit: await this.accounts.auditLog(100), reports: await this.reportsView(), usage: this.usageView() });
+      const listed = await this.accounts.list();
+      const { accounts, invites } = listed;
+      sendJson(res, 200, { me: { login: current.session.login, accountId: current.session.accountId }, csrf: current.session.csrf, accounts, invites, audit: await this.accounts.auditLog(100), reports: await this.reportsView(), usage: await this.usageView(listed) });
+      return true;
+    }
+
+    if (route === '/admin/metrics.json' && req.method === 'GET') {
+      await this.accounts.load(true);
+      sendJson(res, 200, await this.usageView());
       return true;
     }
 

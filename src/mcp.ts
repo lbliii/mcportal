@@ -147,7 +147,7 @@ async function callTool(params: Record<string, unknown>, ctx: ToolContext): Prom
   const decision = authorize(ctx.actor ?? localActor(ctx.userId), toolAction(name), { ownerId: ctx.userId });
   if (!decision.ok) return done(toolError(decision.reason, 'forbidden'), 'denied');
   if (ctx.budget) {
-    const verdict = ctx.budget.take(ctx.userId, toolCost(name, input));
+    const verdict = await ctx.budget.take(ctx.userId, toolCost(name, input));
     if (!verdict.ok) {
       return done(toolError(budgetMessage(verdict), 'rate_limited', { scope: verdict.scope, retryAfterSeconds: verdict.retryAfterSeconds }), 'limited');
     }
@@ -164,8 +164,21 @@ async function callTool(params: Record<string, unknown>, ctx: ToolContext): Prom
   }
 }
 
-/** No external origins: the app is fully self-contained. */
-const ROOM_UI_META = { csp: { connectDomains: [], resourceDomains: [] }, prefersBorder: false } as const;
+/** No external origins: the app is fully self-contained. Includes HTTPS domain when hosted (for ChatGPT Open in app / link handling). */
+function roomUiMeta(updateOrigin?: string) {
+  let domain: string | undefined;
+  if (updateOrigin) {
+    try {
+      const u = new URL(updateOrigin);
+      if (u.protocol === 'https:') domain = u.origin;
+    } catch { /* ignore invalid origin */ }
+  }
+  return {
+    csp: { connectDomains: [] as string[], resourceDomains: [] as string[], frameDomains: [] as string[], baseUriDomains: [] as string[] },
+    prefersBorder: false,
+    ...(domain ? { domain } : {}),
+  };
+}
 
 /** Handle one JSON-RPC message. Returns null for notifications. */
 export async function handleMessage(message: unknown, ctx: ToolContext): Promise<JsonRpcResponse | null> {
@@ -222,7 +235,7 @@ export async function handleMessage(message: unknown, ctx: ToolContext): Promise
             description: 'The room: the user\'s portals, arranged by their layout',
             mimeType: MCP_APP_MIME,
             // On the listing too, so hosts can review it when they connect.
-            _meta: { ui: ROOM_UI_META },
+            _meta: { ui: roomUiMeta(ctx.updateOrigin) },
           },
         ],
       });
@@ -236,7 +249,7 @@ export async function handleMessage(message: unknown, ctx: ToolContext): Promise
             uri: params.uri,
             mimeType: MCP_APP_MIME,
             text: await roomHtml(),
-            _meta: { ui: ROOM_UI_META },
+            _meta: { ui: roomUiMeta(ctx.updateOrigin) },
           },
         ],
       });

@@ -46,6 +46,21 @@ Variable changes trigger their own deploy. To change several at once, set them w
 3. With a dedicated test account, sign in through your agent, open the room, save a link, and open `/account`.
 4. Run the external probe (below) from outside Railway.
 
+## Running multiple instances
+
+With Postgres (`DATABASE_URL`), you can run several replicas. Postgres stores the shared state described below; some browser and cache state remains in each instance's memory.
+
+- **Shared in Postgres:** OAuth clients/tokens, pending sign-in transactions and single-use authorization codes (`mcportal_oauth_pending`), per-minute/daily/global usage budgets (`mcportal_budget_windows`), OAuth and Space rate limiters (`mcportal_rate_limits`), and the background watch-worker lease (`mcportal_leases`).
+- **Worker coordination:** The watch worker renews its lease while a pass runs. Every worker write checks the lease in the same database transaction, so an instance that lost its lease cannot save results or release a newer instance's lease.
+- **Startup:** Instances starting together take a Postgres advisory lock and apply schema migrations one at a time, in a single transaction.
+- **Usage charges:** Each charge updates the user's windows and the global window with row-level atomic upserts in one database query. Either all windows are charged or none are.
+- **Admin and account sessions:** Each instance stores its own browser sessions for `/admin`, `/account` and Space pages. A request sent to another instance sees the user as signed out, and the user must sign in again there. Signing in on that instance replaces the browser's cookie, but does not remove the session stored on the original instance. Signing out ends only the session on the instance that handles the request. Restarting an instance also clears its sessions.
+- **One-time links:** Download and upload links last 15 minutes and work only on the instance that created them. If another instance receives the link, it returns HTTP 410 ("Link expired") and the user must ask for a new link. The failed request does not consume the link on the original instance. Restarting the original instance loses its unused links.
+- **Fetch cache:** Each instance has its own 48 MB in-process fetch cache. Entries and concurrent fetches are not shared, so each instance may fetch the same source separately, and different instances may return different cached versions until their entries expire. A restart starts with an empty cache. This avoids database writes for short-lived public content and keeps cache reads fast.
+- **Operational metrics:** Signed-in admins can read live user counts, cache hit rate, upstream fetch latency (p50/p95), shared budget usage, and per-tool latency (p50/p95) on `/admin` or as JSON at `GET /admin/metrics.json`.
+
+Until these are shared, run a single instance if you need consistently working browser sessions and one-time links. Sticky sessions help route a browser to the same instance, but they do not solve a link opened by another client or an instance restart.
+
 ## Monitor from outside
 
 `npm run ops:check` is a read-only probe. It reads `/health`, then makes authenticated `initialize` and `tools/list` requests. It doesn't open a room, fetch feeds or write data.

@@ -47,9 +47,17 @@ export async function connect(url: string, options: { searchPath?: string } = {}
   return pool as unknown as Queryable;
 }
 
-export const SCHEMA_VERSION = '11';
+export const SCHEMA_VERSION = '12';
 
+/** Create or migrate the schema. Replicas starting together take turns; the whole migration is one transaction. */
 export async function ensureSchema(db: Queryable): Promise<void> {
+  await transaction(db, async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext('mcportal:schema-migration'), hashtext(COALESCE(current_schema(), '')))");
+    await migrateSchema(tx);
+  });
+}
+
+async function migrateSchema(db: Queryable): Promise<void> {
   await db.query(`CREATE TABLE IF NOT EXISTS mcportal_meta (key text PRIMARY KEY, value text NOT NULL)`);
   await db.query(`CREATE TABLE IF NOT EXISTS mcportal_profiles (
     user_id text PRIMARY KEY,
@@ -141,6 +149,95 @@ export async function ensureSchema(db: Queryable): Promise<void> {
   await db.query(`UPDATE mcportal_shares SET root_id = data->'reblogOf'->>'root' WHERE root_id IS NULL AND data ? 'reblogOf'`);
   await db.query(`CREATE INDEX IF NOT EXISTS mcportal_shares_root_created ON mcportal_shares (root_id, created_at DESC) WHERE root_id IS NOT NULL`);
   await db.query(`CREATE UNIQUE INDEX IF NOT EXISTS mcportal_shares_one_reblog ON mcportal_shares (account_id, root_id) WHERE root_id IS NOT NULL`);
+  // v12: multi-instance runtime state (pending OAuth sign-ins/codes, shared usage budgets, rate limiters, worker leases).
+  await db.query(`CREATE TABLE IF NOT EXISTS mcportal_oauth_pending (
+    kind text NOT NULL,
+    id text NOT NULL,
+    data jsonb NOT NULL,
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY (kind, id)
+  )`);
+  await db.query(`CREATE INDEX IF NOT EXISTS mcportal_oauth_pending_expires ON mcportal_oauth_pending (expires_at)`);
+  await db.query(`CREATE TABLE IF NOT EXISTS mcportal_budget_windows (
+    scope text NOT NULL,
+    bucket_key text NOT NULL,
+    used integer NOT NULL,
+    reset_at timestamptz NOT NULL,
+    PRIMARY KEY (scope, bucket_key)
+  )`);
+  await db.query(`CREATE INDEX IF NOT EXISTS mcportal_budget_windows_expires ON mcportal_budget_windows (reset_at)`);
+  await db.query(`CREATE TABLE IF NOT EXISTS mcportal_rate_limits (
+    bucket text NOT NULL,
+    key text NOT NULL,
+    count integer NOT NULL,
+    reset_at timestamptz NOT NULL,
+    PRIMARY KEY (bucket, key)
+  )`);
+  await db.query(`CREATE INDEX IF NOT EXISTS mcportal_rate_limits_expires ON mcportal_rate_limits (reset_at)`);
+  await db.query(`CREATE TABLE IF NOT EXISTS mcportal_leases (
+    name text PRIMARY KEY,
+    owner text NOT NULL,
+    expires_at timestamptz NOT NULL
+  )`);
+  // Each acquisition gets its own token, so a stale holder cannot renew, release or write under a newer lease.
+  await db.query(`ALTER TABLE mcportal_leases ADD COLUMN IF NOT EXISTS token text NOT NULL DEFAULT ''`);
+  // Charge all usage windows in one statement; any refused window rolls back the others.
+  await db.query(`CREATE OR REPLACE FUNCTION mcportal_charge_budget(
+    p_user text, p_cost integer, p_now timestamptz,
+    p_minute double precision, p_day double precision, p_global double precision
+  ) RETURNS TABLE (denied_scope text, denied_until timestamptz)
+  LANGUAGE plpgsql AS $fn$
+  #variable_conflict use_column
+  DECLARE
+    v_ok boolean;
+    v_i integer;
+    v_scope text;
+    v_key text;
+    v_limit double precision;
+    v_reset timestamptz;
+  BEGIN
+    BEGIN
+      -- Same order for every caller: the user's own rows first, the shared global row last.
+      FOR v_i IN 1..3 LOOP
+        IF v_i = 1 THEN
+          v_scope := 'day'; v_key := p_user; v_limit := p_day; v_reset := p_now + 86400 * interval '1 second';
+        ELSIF v_i = 2 THEN
+          v_scope := 'minute'; v_key := p_user; v_limit := p_minute; v_reset := p_now + 60 * interval '1 second';
+        ELSE
+          v_scope := 'global'; v_key := '*'; v_limit := p_global; v_reset := p_now + 86400 * interval '1 second';
+        END IF;
+        v_ok := false;
+        INSERT INTO mcportal_budget_windows AS b (scope, bucket_key, used, reset_at)
+          SELECT v_scope, v_key, p_cost, v_reset WHERE p_cost <= v_limit
+        ON CONFLICT (scope, bucket_key) DO UPDATE SET
+          used = CASE WHEN b.reset_at <= p_now THEN p_cost ELSE b.used + p_cost END,
+          reset_at = CASE WHEN b.reset_at <= p_now THEN EXCLUDED.reset_at ELSE b.reset_at END
+          WHERE (CASE WHEN b.reset_at <= p_now THEN 0 ELSE b.used END)::double precision + p_cost <= v_limit
+        RETURNING true INTO v_ok;
+        IF NOT COALESCE(v_ok, false) THEN
+          RAISE EXCEPTION USING ERRCODE = 'MC001', MESSAGE = 'usage budget exceeded';
+        END IF;
+      END LOOP;
+    EXCEPTION WHEN SQLSTATE 'MC001' THEN
+      RETURN QUERY
+        SELECT w.scope, COALESCE(b.reset_at, p_now + w.span * interval '1 second')
+        FROM (VALUES
+          (1, 'global'::text, '*'::text, p_global, 86400),
+          (2, 'day'::text, p_user, p_day, 86400),
+          (3, 'minute'::text, p_user, p_minute, 60)
+        ) AS w(priority, scope, bucket_key, max_used, span)
+        LEFT JOIN mcportal_budget_windows b
+          ON b.scope = w.scope AND b.bucket_key = w.bucket_key AND b.reset_at > p_now
+        WHERE COALESCE(b.used, 0)::double precision + p_cost > w.max_used
+        ORDER BY w.priority
+        LIMIT 1;
+      IF NOT FOUND THEN
+        -- The window reset in between; ask the caller to retry shortly.
+        RETURN QUERY SELECT v_scope, p_now + interval '1 second';
+      END IF;
+    END;
+  END
+  $fn$`);
   await db.query(
     `INSERT INTO mcportal_meta (key, value) VALUES ('schema_version', $1)
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value WHERE mcportal_meta.value::int < EXCLUDED.value::int`,

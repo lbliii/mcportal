@@ -4,6 +4,7 @@ import { fetchDocPage } from './adapters/docs/pages.ts';
 import { fetchGithub, REPO_PATTERN } from './adapters/github.ts';
 import { artistEvents, calendarEvents, findArtists, resolveArtist, type ArtistCandidate } from './adapters/events.ts';
 import { AppError, isAppError } from './lib/errors.ts';
+import type { WriteFence } from './lib/document.ts';
 import { assertPublicUrl } from './lib/safe-fetch.ts';
 import { clean } from './lib/text.ts';
 import type { Logger } from './lib/log.ts';
@@ -77,16 +78,19 @@ export async function watchAction(input: WatchInput, ctx: ToolContext, now = Dat
 }
 function validateVisible(state: WatchState, now: number): WatchState { const visible=structuredClone(state); pruneWatches(visible,now); for (const w of visible.watches) { delete w.baseline; delete w.lease; } return {watches:visible.watches,inbox:visible.inbox}; }
 /** Acquire a durable lease before fetching. Deletion, pause or a replaced lease discards late results. */
-export async function checkWatch(id: string,ctx: ToolContext,now=Date.now(),force=false): Promise<boolean> {
+export async function checkWatch(id: string,ctx: ToolContext,now=Date.now(),force=false,fence?: WriteFence): Promise<boolean> {
   const store=need(ctx.experiences,'Watches are unavailable.'), token=nonce('lease');
   const watch=await store.update(ctx.userId,state=>{
     const w=state.watches.find(w=>w.id===id);
-    if (!w || w.paused || w.lease && Date.parse(w.lease.until)>now || !force && Date.parse(w.nextCheck)>now) return {result:null};
+    // The current worker may immediately take over a watch claimed by a previous worker lease.
+    // Manual checks have no worker token and keep their own lease.
+    const abandoned=!!fence && !!w?.lease?.worker && w.lease.worker!==fence.token;
+    if (!w || w.paused || w.lease && !abandoned && Date.parse(w.lease.until)>now || !force && Date.parse(w.nextCheck)>now) return {result:null};
     // Manual refreshes have a minimum interval too; one person's UI cannot create a tight poller.
     if (force && w.lastAttempt && now-Date.parse(w.lastAttempt)<60000) throw new AppError('conflict','This watch was checked less than a minute ago.');
-    w.lease={token,until:stamp(now+120000)}; w.lastAttempt=stamp(now);
+    w.lease={token,until:stamp(now+120000),...(fence?{worker:fence.token}:{})}; w.lastAttempt=stamp(now);
     return {state,result:structuredClone(w)};
-  });
+  },fence);
   if (!watch) return false;
   let text: string|undefined, events: WatchedEvent[]|undefined, warning: string|undefined, failure: string|undefined;
   try {
@@ -136,31 +140,65 @@ export async function checkWatch(id: string,ctx: ToolContext,now=Date.now(),forc
       }
     }
     pruneWatches(state,now); return {state,result:undefined};
-  });
+  },fence);
   return true;
 }
 /** Fair, bounded pass: rotate across owners and execute at most 20 due watches. */
-export function startWatchWorker(store: NonNullable<ToolContext['experiences']>,context:(owner:string)=>ToolContext,log:Logger,timing={firstAfterMs:10000,everyMs:60000}, enabled:()=>boolean|Promise<boolean>=()=>true):()=>void {
+export function startWatchWorker(store: NonNullable<ToolContext['experiences']>,context:(owner:string)=>ToolContext,log:Logger,timing:{firstAfterMs:number;everyMs:number;leaseMs?:number;heartbeatMs?:number}={firstAfterMs:10000,everyMs:60000}, enabled:()=>boolean|Promise<boolean>=()=>true, lease?: import('./db/runtime.ts').WorkerLease):()=>void {
   let busy=false,offset=0,stopped=false;
   const run=async()=>{
     if (busy || stopped) return; busy=true;
+    let held: import('./db/runtime.ts').HeldLease | null=null;
+    let heartbeat: ReturnType<typeof setInterval> | undefined;
+    let renewing: Promise<void> | undefined;
+    let lost=false;
     try {
       if (!(await enabled())) return;
+      if (lease) {
+        const ttl=timing.leaseMs ?? Math.max(90_000,timing.everyMs*2);
+        held=await lease.acquire(ttl);
+        if (!held) return;
+        const current=held;
+        heartbeat=setInterval(()=>{
+          if (renewing || lost) return;
+          renewing=current.renew().then(ok=>{
+            if (!ok) { lost=true; log.warn('watch.lease_lost',{}); }
+          },(error:unknown)=>{
+            // A database blip doesn't prove the lease is lost; every write still checks it in the database.
+            log.warn('watch.lease_renew_failed',{code:isAppError(error)?error.code:'internal'});
+          }).finally(()=>{renewing=undefined;});
+        },timing.heartbeatMs ?? Math.max(1,Math.floor(ttl/3)));
+        heartbeat.unref();
+      }
       const owners=await store.owners(); if (!owners.length) return;
       let jobs=0;
-      for (let n=0;n<owners.length && n<100 && jobs<20 && !stopped;n++) {
-        const owner=owners[(offset+n)%owners.length]!,ctx=context(owner);
+      for (let n=0;n<owners.length && n<100 && jobs<20 && !stopped && !lost;n++) {
+        const owner=owners[(offset+n)%owners.length]!;
+        const ctx=context(owner);
         // Access revocation suspends background work, too.
         if (ctx.actor && ctx.actor.status!=='active') continue;
         const state=(await store.get(owner)).state;
         for (const w of state.watches.filter(w=>!w.paused && Date.parse(w.nextCheck)<=Date.now()).sort((a,b)=>a.nextCheck.localeCompare(b.nextCheck)).slice(0,5)) {
-          if (jobs>=20 || stopped) break;
-          jobs++; try { await checkWatch(w.id,ctx); } catch (error) { log.warn('watch.failed',{code:isAppError(error)?error.code:'internal'}); }
+          if (jobs>=20 || stopped || lost) break;
+          jobs++; try {
+            await checkWatch(w.id,ctx,Date.now(),false,held?.fence);
+          } catch (error) {
+            if (held && !lost) {
+              try { await held.fence.assertHeld(); } catch { lost=true; }
+            }
+            if (lost) log.warn('watch.lease_lost',{});
+            else log.warn('watch.failed',{code:isAppError(error)?error.code:'internal'});
+          }
         }
       }
-      offset=(offset+1)%owners.length;
+      if (!lost) offset=(offset+1)%owners.length;
     } catch (error) { log.warn('watch.worker_failed',{code:isAppError(error)?error.code:'internal'}); }
-    finally { busy=false; }
+    finally {
+      if (heartbeat) clearInterval(heartbeat);
+      if (renewing) await renewing;
+      try { if (held) await held.release(); } catch { /* lease expires */ }
+      busy=false;
+    }
   };
   const first=setTimeout(()=>void run(),timing.firstAfterMs),every=setInterval(()=>void run(),timing.everyMs); first.unref(); every.unref();
   return ()=>{stopped=true;clearTimeout(first);clearInterval(every);};

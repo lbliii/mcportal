@@ -1,5 +1,6 @@
   /* One global destination row; preferences and occasional activities open on demand. */
   :root .bar .brand-word { display:block; }
+  :root.fullscreen body { padding-bottom:var(--mp-safe-bottom, 0px); padding-left:var(--mp-safe-left, 0px); padding-right:var(--mp-safe-right, 0px); }
   .experience-nav { display:flex; align-items:center; gap:var(--mp-space-4); padding:0; border:0; overflow:visible; }
   .experience-nav button { position:relative; display:inline-flex; align-items:center; justify-content:center; gap:var(--mp-control-gap); min-width:var(--mp-control-height); min-height:var(--mp-control-height); padding:var(--mp-control-padding-block) var(--mp-control-padding-inline); border:0; border-radius:var(--mp-radius-control); background:transparent; color:var(--mp-text-secondary); font:inherit; font-size:var(--mp-type-13); font-weight:var(--mp-weight-medium); white-space:nowrap; cursor:pointer; }
   .experience-nav button.ib { padding:0; }

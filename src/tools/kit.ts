@@ -17,7 +17,7 @@ import type { CollectionStore } from '../collections.ts';
 import type { ExperienceStore } from '../experiences.ts';
 import type { CatchupInput } from '../catchup.ts';
 import type { CatchupSession } from '../experiences.ts';
-import type { UsageBudget } from '../lib/budget.ts';
+import type { BudgetStore } from '../lib/budget.ts';
 import { AppError, ERROR_CODES, errorCode, isAppError, type ErrorCode } from '../lib/errors.ts';
 import type { Logger } from '../lib/log.ts';
 import type { ToolMetrics } from '../lib/metrics.ts';
@@ -80,7 +80,7 @@ export interface ToolContext extends SourceDeps {
   toolsChanged?: (() => void) | undefined;
   userId: string;
   /** Hosted server only: charged per tool call. Local stdio has none (unlimited). */
-  budget?: UsageBudget | undefined;
+  budget?: BudgetStore | undefined;
   /** Who is acting (role, status). Absent = the local owner. */
   actor?: Actor | undefined;
   /** Set by the dispatcher for each call, with the tool name and request id attached. */

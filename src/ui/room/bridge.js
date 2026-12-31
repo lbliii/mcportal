@@ -196,6 +196,14 @@
   function applyHostContext(ctx) {
     if (!ctx) return;
     theme.update(ctx);
+    if (ctx.safeAreaInsets && typeof ctx.safeAreaInsets === 'object') {
+      const s = ctx.safeAreaInsets;
+      const px = (/** @type {unknown} */ v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? `${Math.round(v)}px` : '0px');
+      root.style.setProperty('--mp-safe-top', px(s.top));
+      root.style.setProperty('--mp-safe-right', px(s.right));
+      root.style.setProperty('--mp-safe-bottom', px(s.bottom));
+      root.style.setProperty('--mp-safe-left', px(s.left));
+    }
     if (Array.isArray(ctx.availableDisplayModes)) canFullscreen = ctx.availableDisplayModes.includes('fullscreen');
     if (ctx.displayMode) setDisplayMode(ctx.displayMode);
     $('btnExpand').hidden = !canFullscreen;

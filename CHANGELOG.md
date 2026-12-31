@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Operations
+- Support multiple hosted instances with Postgres by sharing pending sign-ins, usage budgets, rate limits and watch-worker leases (database schema v12, created at startup). Watch-worker leases renew during a pass and prevent writes after a lease is lost; startup migrations are serialized.
+- Add user counts, cache hit rate and fetch and tool latency percentiles to the admin page.
+- Respect the host's safe-area insets in the fullscreen room view.
+
 ### Design system
 - Tighten optional screens with shared compact headings, responsive panes and Library result rows. Keep checkbox glyphs small inside touch-friendly labels, disclose Space customization, and use named reader icons and keyboard-accessible Space tabs. Add density, narrow-layout and shared-pattern drift checks.
 

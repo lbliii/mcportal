@@ -128,7 +128,8 @@
   const pictureWatches = new Map();
   /** @type {Set<HTMLElement>} */
   const wanted = new Set();
-  let pictureTimer = 0, pictureBusy = false, pictureBytes = 0;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */ let pictureTimer;
+  let pictureBusy = false, pictureBytes = 0;
 
   /** @param {HTMLElement} node a picture element, with data-img */
   function showPicture(node) {
