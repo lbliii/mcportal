@@ -129,7 +129,13 @@ The image listens on `0.0.0.0:8787` and stores files in `/data`. It refuses to s
 
 With Postgres (`DATABASE_URL` set), you can run multiple instances behind a load balancer. Pending OAuth sign-ins and authorization codes, usage budgets, and rate limiters are stored atomically in Postgres, and the background watch worker coordinates via a Postgres lease so only one replica runs a pass at a time.
 
-Each instance keeps its own bounded in-process fetch cache (48 MB) to avoid database write churn and keep synchronous cache reads fast; browser sessions for `/admin` and `/account` remain per-instance (users simply sign in again if routed to another replica). With file-backed storage (no `DATABASE_URL`), run a single instance.
+- **Admin and account sessions:** Each instance stores its own browser sessions for `/admin`, `/account` and Space pages. A request sent to another instance sees the user as signed out, and the user must sign in again there. Signing in on that instance replaces the browser's cookie, but does not remove the session stored on the original instance. Signing out ends only the session on the instance that handles the request. Restarting an instance also clears its sessions.
+- **One-time links:** Download and upload links last 15 minutes and work only on the instance that created them. If another instance receives the link, it returns HTTP 410 ("Link expired") and the user must ask for a new link. The failed request does not consume the link on the original instance. Restarting the original instance loses its unused links.
+- **Fetch cache:** Each instance has its own 48 MB in-process fetch cache. Entries and concurrent fetches are not shared, so each instance may fetch the same source separately, and different instances may return different cached versions until their entries expire. A restart starts with an empty cache. This avoids database writes for short-lived public content and keeps cache reads fast.
+
+Until these are shared, run a single instance if you need consistently working browser sessions and one-time links. Sticky sessions help route a browser to the same instance, but they do not solve a link opened by another client or an instance restart.
+
+With file-backed storage (no `DATABASE_URL`), run a single instance.
 
 ## Next
 

@@ -6,9 +6,11 @@
 import { randomUUID } from 'node:crypto';
 import { sha256Hex } from '../lib/ids.ts';
 import type { OAuthCode, OAuthTxn, PendingAuthStore } from '../auth/pending.ts';
-import { DAY_MS, DEFAULT_LIMITS, MINUTE_MS, type BudgetLimits, type BudgetSnapshot, type BudgetStore, type BudgetVerdict } from '../lib/budget.ts';
+import { DAY_MS, DEFAULT_LIMITS, type BudgetLimits, type BudgetSnapshot, type BudgetStore, type BudgetVerdict } from '../lib/budget.ts';
 import type { RateLimitStore, RateLimiterFactory } from '../lib/rate-limit.ts';
-import { transaction, type Queryable } from './schema.ts';
+import type { Queryable } from './schema.ts';
+import type { WriteFence } from '../lib/document.ts';
+import { AppError } from '../lib/errors.ts';
 
 /** Postgres-backed pending OAuth sign-ins, GitHub states, and single-use codes. Keys are SHA-256 hashes. */
 export class PgPendingAuthStore implements PendingAuthStore {
@@ -112,45 +114,17 @@ export class PgUsageBudget implements BudgetStore {
     this.now = now;
   }
 
+  /** Charge all windows in one database round trip; conditional row upserts make the charge all-or-nothing. */
   async take(userId: string, cost: number): Promise<BudgetVerdict> {
     const now = this.now();
-    return transaction(this.db, async (tx) => {
-      // Lock in fixed order (global, then user) so concurrent transactions never deadlock.
-      await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, ['budget:global']);
-      await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`budget:user:${userId}`]);
-
-      const readWindow = async (scope: 'global' | 'day' | 'minute', key: string, spanMs: number) => {
-        const { rows } = await tx.query<{ used: number; reset_at: string | Date }>(
-          `SELECT used, reset_at FROM mcportal_budget_windows WHERE scope = $1 AND bucket_key = $2`,
-          [scope, key],
-        );
-        const row = rows[0];
-        const resetAt = row ? new Date(row.reset_at).getTime() : 0;
-        if (!row || resetAt <= now) return { used: 0, resetAt: now + spanMs };
-        return { used: Number(row.used), resetAt };
-      };
-
-      const g = await readWindow('global', '*', DAY_MS);
-      const d = await readWindow('day', userId, DAY_MS);
-      const m = await readWindow('minute', userId, MINUTE_MS);
-      const wait = (resetAt: number) => Math.max(1, Math.ceil((resetAt - now) / 1000));
-
-      if (g.used + cost > this.limits.globalPerDay) return { ok: false, scope: 'global', retryAfterSeconds: wait(g.resetAt) };
-      if (d.used + cost > this.limits.perDay) return { ok: false, scope: 'day', retryAfterSeconds: wait(d.resetAt) };
-      if (m.used + cost > this.limits.perMinute) return { ok: false, scope: 'minute', retryAfterSeconds: wait(m.resetAt) };
-
-      const upsert = async (scope: 'global' | 'day' | 'minute', key: string, used: number, resetAt: number) => {
-        await tx.query(
-          `INSERT INTO mcportal_budget_windows (scope, bucket_key, used, reset_at) VALUES ($1, $2, $3, $4)
-           ON CONFLICT (scope, bucket_key) DO UPDATE SET used = EXCLUDED.used, reset_at = EXCLUDED.reset_at`,
-          [scope, key, used, new Date(resetAt).toISOString()],
-        );
-      };
-      await upsert('global', '*', g.used + cost, g.resetAt);
-      await upsert('day', userId, d.used + cost, d.resetAt);
-      await upsert('minute', userId, m.used + cost, m.resetAt);
-      return { ok: true };
-    });
+    const { rows } = await this.db.query<{ denied_scope: 'global' | 'day' | 'minute'; denied_until: string | Date }>(
+      `SELECT denied_scope, denied_until FROM mcportal_charge_budget($1, $2, $3, $4, $5, $6)`,
+      [userId, cost, new Date(now).toISOString(), this.limits.perMinute, this.limits.perDay, this.limits.globalPerDay],
+    );
+    const denied = rows[0];
+    if (!denied) return { ok: true };
+    const until = new Date(denied.denied_until).getTime();
+    return { ok: false, scope: denied.denied_scope, retryAfterSeconds: Math.max(1, Math.ceil((until - now) / 1000)) };
   }
 
   async snapshot(top = 20): Promise<BudgetSnapshot> {
@@ -176,7 +150,12 @@ export class PgUsageBudget implements BudgetStore {
 
   async prune(): Promise<number> {
     const { rows } = await this.db.query<{ count: string }>(
-      `WITH gone AS (DELETE FROM mcportal_budget_windows WHERE reset_at <= $1 RETURNING 1)
+      `WITH candidates AS (
+         SELECT scope, bucket_key FROM mcportal_budget_windows WHERE reset_at <= $1 FOR UPDATE SKIP LOCKED
+       ), gone AS (
+         DELETE FROM mcportal_budget_windows b USING candidates c
+         WHERE b.scope = c.scope AND b.bucket_key = c.bucket_key RETURNING 1
+       )
        SELECT count(*)::text AS count FROM gone`,
       [new Date(this.now()).toISOString()],
     );
@@ -232,8 +211,20 @@ export function pgRateLimiterFactory(db: Queryable, now: () => number = Date.now
 
 /** A distributed lease for background workers so only one replica runs a pass at a time. */
 export interface WorkerLease {
-  /** Try to acquire the lease for `ttlMs`. Returns a release function, or null if held by another instance. */
-  acquire(ttlMs: number): Promise<(() => Promise<void>) | null>;
+  /**
+   * Try to acquire the lease for ttlMs. Returns the holding, or null when it is held.
+   * If the same owner already holds it, the existing lease is extended and null is
+   * returned: the caller must not start a second concurrent pass.
+   */
+  acquire(ttlMs: number): Promise<HeldLease | null>;
+}
+
+export interface HeldLease {
+  readonly fence: WriteFence;
+  /** Extend this acquisition only if it is still current and unexpired. False means it was lost. */
+  renew(): Promise<boolean>;
+  /** Release this acquisition; a newer holder's lease is left alone. */
+  release(): Promise<void>;
 }
 
 /** Postgres-backed worker lease using mcportal_leases (safe with pooled connections and crashes). */
@@ -250,22 +241,58 @@ export class PgLease implements WorkerLease {
     this.now = options.now ?? Date.now;
   }
 
-  async acquire(ttlMs: number): Promise<(() => Promise<void>) | null> {
+  async acquire(ttlMs: number): Promise<HeldLease | null> {
+    const token = randomUUID();
+    const iso = (ms: number) => new Date(ms).toISOString();
     const now = this.now();
-    const nowIso = new Date(now).toISOString();
-    const expiresIso = new Date(now + ttlMs).toISOString();
-    const { rows } = await this.db.query<{ owner: string }>(
-      `INSERT INTO mcportal_leases (name, owner, expires_at)
-       VALUES ($1, $2, $3)
+    const { rows } = await this.db.query<{ token: string }>(
+      `INSERT INTO mcportal_leases AS l (name, owner, token, expires_at)
+       VALUES ($1, $2, $3, $4)
        ON CONFLICT (name) DO UPDATE
-         SET owner = EXCLUDED.owner, expires_at = EXCLUDED.expires_at
-         WHERE mcportal_leases.expires_at <= $4 OR mcportal_leases.owner = EXCLUDED.owner
-       RETURNING owner`,
-      [this.name, this.owner, expiresIso, nowIso],
+         SET owner = EXCLUDED.owner,
+             token = CASE WHEN l.expires_at > $5 AND l.owner = EXCLUDED.owner THEN l.token ELSE EXCLUDED.token END,
+             expires_at = CASE WHEN l.expires_at > $5 AND l.owner = EXCLUDED.owner THEN GREATEST(l.expires_at, EXCLUDED.expires_at) ELSE EXCLUDED.expires_at END
+         WHERE l.expires_at <= $5 OR l.owner = EXCLUDED.owner
+       RETURNING token`,
+      [this.name, this.owner, token, iso(now + ttlMs), iso(now)],
     );
-    if (rows[0]?.owner !== this.owner) return null;
-    return async () => {
-      await this.db.query(`DELETE FROM mcportal_leases WHERE name = $1 AND owner = $2`, [this.name, this.owner]);
+    if (rows[0]?.token !== token) return null;
+    let released = false;
+    const renew = async (): Promise<boolean> => {
+      if (released) return false;
+      const at = this.now();
+      const result = await this.db.query<{ name: string }>(
+        `UPDATE mcportal_leases SET expires_at = $4
+         WHERE name = $1 AND owner = $2 AND token = $3 AND expires_at > $5
+         RETURNING name`,
+        [this.name, this.owner, token, iso(at + ttlMs), iso(at)],
+      );
+      return result.rows.length > 0;
+    };
+    const fence: WriteFence = {
+      name: this.name,
+      owner: this.owner,
+      token,
+      now: this.now,
+      assertHeld: async () => {
+        if (released) throw new AppError('conflict', 'The watch worker lost its lease');
+        const result = await this.db.query(
+          `SELECT 1 FROM mcportal_leases WHERE name = $1 AND owner = $2 AND token = $3 AND expires_at > $4`,
+          [this.name, this.owner, token, iso(this.now())],
+        );
+        if (!result.rows.length) throw new AppError('conflict', 'The watch worker lost its lease');
+      },
+    };
+    return {
+      fence,
+      renew,
+      release: async () => {
+        released = true;
+        await this.db.query(
+          `DELETE FROM mcportal_leases WHERE name = $1 AND owner = $2 AND token = $3`,
+          [this.name, this.owner, token],
+        );
+      },
     };
   }
 }

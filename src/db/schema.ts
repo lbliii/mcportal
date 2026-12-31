@@ -49,7 +49,15 @@ export async function connect(url: string, options: { searchPath?: string } = {}
 
 export const SCHEMA_VERSION = '12';
 
+/** Create or migrate the schema. Replicas starting together take turns; the whole migration is one transaction. */
 export async function ensureSchema(db: Queryable): Promise<void> {
+  await transaction(db, async (tx) => {
+    await tx.query("SELECT pg_advisory_xact_lock(hashtext('mcportal:schema-migration'), hashtext(COALESCE(current_schema(), '')))");
+    await migrateSchema(tx);
+  });
+}
+
+async function migrateSchema(db: Queryable): Promise<void> {
   await db.query(`CREATE TABLE IF NOT EXISTS mcportal_meta (key text PRIMARY KEY, value text NOT NULL)`);
   await db.query(`CREATE TABLE IF NOT EXISTS mcportal_profiles (
     user_id text PRIMARY KEY,
@@ -171,6 +179,65 @@ export async function ensureSchema(db: Queryable): Promise<void> {
     owner text NOT NULL,
     expires_at timestamptz NOT NULL
   )`);
+  // Each acquisition gets its own token, so a stale holder cannot renew, release or write under a newer lease.
+  await db.query(`ALTER TABLE mcportal_leases ADD COLUMN IF NOT EXISTS token text NOT NULL DEFAULT ''`);
+  // Charge all usage windows in one statement; any refused window rolls back the others.
+  await db.query(`CREATE OR REPLACE FUNCTION mcportal_charge_budget(
+    p_user text, p_cost integer, p_now timestamptz,
+    p_minute double precision, p_day double precision, p_global double precision
+  ) RETURNS TABLE (denied_scope text, denied_until timestamptz)
+  LANGUAGE plpgsql AS $fn$
+  #variable_conflict use_column
+  DECLARE
+    v_ok boolean;
+    v_i integer;
+    v_scope text;
+    v_key text;
+    v_limit double precision;
+    v_reset timestamptz;
+  BEGIN
+    BEGIN
+      -- Same order for every caller: the user's own rows first, the shared global row last.
+      FOR v_i IN 1..3 LOOP
+        IF v_i = 1 THEN
+          v_scope := 'day'; v_key := p_user; v_limit := p_day; v_reset := p_now + 86400 * interval '1 second';
+        ELSIF v_i = 2 THEN
+          v_scope := 'minute'; v_key := p_user; v_limit := p_minute; v_reset := p_now + 60 * interval '1 second';
+        ELSE
+          v_scope := 'global'; v_key := '*'; v_limit := p_global; v_reset := p_now + 86400 * interval '1 second';
+        END IF;
+        v_ok := false;
+        INSERT INTO mcportal_budget_windows AS b (scope, bucket_key, used, reset_at)
+          SELECT v_scope, v_key, p_cost, v_reset WHERE p_cost <= v_limit
+        ON CONFLICT (scope, bucket_key) DO UPDATE SET
+          used = CASE WHEN b.reset_at <= p_now THEN p_cost ELSE b.used + p_cost END,
+          reset_at = CASE WHEN b.reset_at <= p_now THEN EXCLUDED.reset_at ELSE b.reset_at END
+          WHERE (CASE WHEN b.reset_at <= p_now THEN 0 ELSE b.used END)::double precision + p_cost <= v_limit
+        RETURNING true INTO v_ok;
+        IF NOT COALESCE(v_ok, false) THEN
+          RAISE EXCEPTION USING ERRCODE = 'MC001', MESSAGE = 'usage budget exceeded';
+        END IF;
+      END LOOP;
+    EXCEPTION WHEN SQLSTATE 'MC001' THEN
+      RETURN QUERY
+        SELECT w.scope, COALESCE(b.reset_at, p_now + w.span * interval '1 second')
+        FROM (VALUES
+          (1, 'global'::text, '*'::text, p_global, 86400),
+          (2, 'day'::text, p_user, p_day, 86400),
+          (3, 'minute'::text, p_user, p_minute, 60)
+        ) AS w(priority, scope, bucket_key, max_used, span)
+        LEFT JOIN mcportal_budget_windows b
+          ON b.scope = w.scope AND b.bucket_key = w.bucket_key AND b.reset_at > p_now
+        WHERE COALESCE(b.used, 0)::double precision + p_cost > w.max_used
+        ORDER BY w.priority
+        LIMIT 1;
+      IF NOT FOUND THEN
+        -- The window reset in between; ask the caller to retry shortly.
+        RETURN QUERY SELECT v_scope, p_now + interval '1 second';
+      END IF;
+    END;
+  END
+  $fn$`);
   await db.query(
     `INSERT INTO mcportal_meta (key, value) VALUES ('schema_version', $1)
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value WHERE mcportal_meta.value::int < EXCLUDED.value::int`,

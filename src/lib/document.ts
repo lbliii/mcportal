@@ -13,6 +13,17 @@ import { AppError, errorMessage } from './errors.ts';
 import { KeyedMutex } from './files.ts';
 import { processLogger, type Logger } from './log.ts';
 
+/** A worker lease that must still be held when a document write commits. */
+export interface WriteFence {
+  readonly name: string;
+  readonly owner: string;
+  readonly token: string;
+  /** Throws if this lease is no longer held (for stores outside Postgres). */
+  assertHeld(): Promise<void>;
+  /** The time used to judge expiry. */
+  now(): number;
+}
+
 /** Where a document lives. `read` returns undefined when nothing is stored yet. */
 export interface DocumentPersistence {
   read(): Promise<string | undefined>;
@@ -22,7 +33,7 @@ export interface DocumentPersistence {
    * row). Without it, a change is atomic within this process only, which is all a
    * file on one machine needs. `change` returns json undefined to write nothing.
    */
-  transact?<R>(change: (raw: string | undefined) => { json?: string; result: R }): Promise<R>;
+  transact?<R>(change: (raw: string | undefined) => { json?: string; result: R }, fence?: WriteFence): Promise<R>;
 }
 
 /** The stored document as a plain object ({} when there is none yet). Throws when it can't be read. */
@@ -121,7 +132,7 @@ export class SharedDocument<T extends object> {
   }
 
   /** Change the stored document and return what `change` returns. `change` must be synchronous. */
-  update<R>(change: (doc: T) => R): Promise<R> {
+  update<R>(change: (doc: T) => R, fence?: WriteFence): Promise<R> {
     return this.mutex.run(this.name, async () => {
       let next: T | undefined;
       const apply = (raw: string | undefined) => {
@@ -132,8 +143,9 @@ export class SharedDocument<T extends object> {
         return { json: JSON.stringify(doc), result };
       };
       let result: R;
-      if (this.persistence.transact) result = await this.persistence.transact(apply);
+      if (this.persistence.transact) result = await (fence ? this.persistence.transact(apply, fence) : this.persistence.transact(apply));
       else {
+        if (fence) throw new Error('This store cannot enforce a write fence');
         const applied = apply(await this.persistence.read());
         await this.persistence.write(applied.json);
         result = applied.result;
@@ -153,7 +165,8 @@ export function memoryPersistence(initial?: string): DocumentPersistence {
       value = json;
     },
     // Synchronous between reading and writing, so nothing can interleave.
-    transact: async (change) => {
+    transact: async (change, fence) => {
+      if (fence) await fence.assertHeld();
       const { json, result } = change(value);
       if (json !== undefined) value = json;
       return result;

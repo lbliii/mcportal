@@ -439,10 +439,15 @@ describe('Priority 2: Multi-instance safety (two-instance simulations)', () => {
 
     const makeLease = (id: string): WorkerLease => ({
       async acquire() {
-        if (holder && holder !== id) return null;
+        if (holder) return null;
         holder = id;
-        return async () => {
-          if (holder === id) holder = null;
+        return {
+          fence: {
+            name: 'watch-worker', owner: id, token: id, now: Date.now,
+            assertHeld: async () => { if (holder !== id) throw new Error('lease lost'); },
+          },
+          renew: async () => holder === id,
+          release: async () => { if (holder === id) holder = null; },
         };
       },
     });

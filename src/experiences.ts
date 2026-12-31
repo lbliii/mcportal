@@ -1,6 +1,6 @@
 /** Durable reading sessions. The account's layout and article-reading state stay separate. */
 import { fileAuthPersistence } from './auth/store.ts';
-import { SharedDocument, memoryPersistence, type DocumentPersistence } from './lib/document.ts';
+import { SharedDocument, memoryPersistence, type DocumentPersistence, type WriteFence } from './lib/document.ts';
 import { AppError } from './lib/errors.ts';
 import { defaultDataDir } from './lib/files.ts';
 import { canonicalReadingUrl } from './reading.ts';
@@ -17,7 +17,7 @@ export interface ExperienceStore {
   owners(): Promise<string[]>;
   purgeExpired(now?: number): Promise<number>;
   get(userId: string): Promise<ExperienceRecord>;
-  update<R>(userId: string, change: (state: ExperienceState) => { state?: ExperienceState; result: R }): Promise<R>;
+  update<R>(userId: string, change: (state: ExperienceState) => { state?: ExperienceState; result: R }, fence?: WriteFence): Promise<R>;
   replaceIf(userId: string, state: ExperienceState, rev: number): Promise<number>;
   import(userId: string, state: unknown): Promise<void>;
   deleteAll(userId: string): Promise<void>;
@@ -76,7 +76,7 @@ export class DocumentExperienceStore implements ExperienceStore {
   }
   async owners(): Promise<string[]> { return (await this.data.get()).records.map(r => r.owner); }
   async get(userId: string): Promise<ExperienceRecord> { const r = (await this.data.get()).records.find(r => r.owner === userId); return r ? structuredClone({ state: r.state, rev: r.rev }) : { state: emptyExperiences(), rev: 0 }; }
-  async update<R>(userId: string, change: (state: ExperienceState) => { state?: ExperienceState; result: R }): Promise<R> {
+  async update<R>(userId: string, change: (state: ExperienceState) => { state?: ExperienceState; result: R }, fence?: WriteFence): Promise<R> {
     return this.data.update(doc => {
       let r = doc.records.find(r => r.owner === userId);
       const next = change(structuredClone(r?.state || emptyExperiences()));
@@ -86,7 +86,7 @@ export class DocumentExperienceStore implements ExperienceStore {
         r.state = state; r.rev++;
       }
       return next.result;
-    });
+    }, fence);
   }
   async replaceIf(userId: string, state: ExperienceState, rev: number) {
     return this.data.update(doc => {

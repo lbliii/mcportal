@@ -3,7 +3,7 @@
 ## Unreleased
 
 ### Operations
-- Support multiple hosted instances with Postgres by sharing pending sign-ins, usage budgets, rate limits and watch-worker leases (database schema v12, created at startup).
+- Support multiple hosted instances with Postgres by sharing pending sign-ins, usage budgets, rate limits and watch-worker leases (database schema v12, created at startup). Watch-worker leases renew during a pass and prevent writes after a lease is lost; startup migrations are serialized.
 - Add user counts, cache hit rate and fetch and tool latency percentiles to the admin page.
 - Respect the host's safe-area insets in the fullscreen room view.
 
