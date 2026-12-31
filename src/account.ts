@@ -43,6 +43,7 @@ import type { SeenStore } from './seen.ts';
 import type { ReadingStore } from './reading.ts';
 import type { ProfileStore } from './store.ts';
 import type { SourceDeps } from './sources.ts';
+import type { RateLimiterFactory } from './lib/rate-limit.ts';
 
 const SESSION_MS = 3600 * 1000;
 const DOWNLOAD_MS = 15 * 60 * 1000;
@@ -70,6 +71,7 @@ export interface AccountDeps {
   publicUrl: string;
   log?: Logger | undefined;
   now?: (() => number) | undefined;
+  rateLimiterFactory?: RateLimiterFactory | undefined;
 }
 
 const hash = sha256Hex;
@@ -220,7 +222,7 @@ export class AccountPage {
     this.now = deps.now ?? Date.now;
     this.sessions = new PageSessions('account', { publicUrl: deps.publicUrl, ttlMs: SESSION_MS, max: MAX_ENTRIES, now: this.now });
     if (deps.publicProfiles && deps.social) {
-      this.spaceLinks = new SpaceLinks({ accounts: deps.accounts, oauth: deps.oauth, publicProfiles: deps.publicProfiles, social: deps.social, images: deps.images, sessions: this.sessions, publicUrl: deps.publicUrl, log: deps.log, trustProxy: deps.trustProxy, now: deps.now });
+      this.spaceLinks = new SpaceLinks({ accounts: deps.accounts, oauth: deps.oauth, publicProfiles: deps.publicProfiles, social: deps.social, images: deps.images, sessions: this.sessions, publicUrl: deps.publicUrl, log: deps.log, trustProxy: deps.trustProxy, now: deps.now , rateLimiterFactory: deps.rateLimiterFactory });
     }
   }
 

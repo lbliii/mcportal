@@ -26,7 +26,7 @@ Hosts that omit the newer message and context fields get the inline reader.
 | Claude web | Untested | Untested | Untested | Hosted connector only |
 | Claude mobile | Untested | Untested | Untested | Hosted connector only |
 | Claude Code | Untested | Untested | Untested | A terminal: expect text results rather than cards |
-| ChatGPT | Untested | Untested | Untested | |
+| ChatGPT | Ready for live test | Ready for live test | Ready for live test | Verified locally against OpenAI's MCP Apps & OAuth 2.1 (CIMD, PKCE S256, RFC 9207 `iss`, `_meta.ui` CSP/domain, `safeAreaInsets`); live ChatGPT run pending |
 
 A host that renders no MCP Apps view still gets every tool's text result.
 

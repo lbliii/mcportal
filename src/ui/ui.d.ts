@@ -176,6 +176,8 @@ declare global {
 
   /** Usage on this instance (admin.ts usageView); each half is missing when that feature is off. */
   type AdminUsage = {
+    users?: { total: number; active: number; suspended: number; invited: number };
+    cache?: import('../lib/cache.ts').CacheStats;
     budget?: Omit<import('../lib/budget.ts').BudgetSnapshot, 'today'> & { today: Array<import('../lib/budget.ts').BudgetSnapshot['today'][number] & { login: string | null }> };
     tools?: ReturnType<import('../lib/metrics.ts').ToolMetrics['snapshot']>;
   };

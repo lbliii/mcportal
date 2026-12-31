@@ -140,12 +140,17 @@ export async function checkWatch(id: string,ctx: ToolContext,now=Date.now(),forc
   return true;
 }
 /** Fair, bounded pass: rotate across owners and execute at most 20 due watches. */
-export function startWatchWorker(store: NonNullable<ToolContext['experiences']>,context:(owner:string)=>ToolContext,log:Logger,timing={firstAfterMs:10000,everyMs:60000}, enabled:()=>boolean|Promise<boolean>=()=>true):()=>void {
+export function startWatchWorker(store: NonNullable<ToolContext['experiences']>,context:(owner:string)=>ToolContext,log:Logger,timing={firstAfterMs:10000,everyMs:60000}, enabled:()=>boolean|Promise<boolean>=()=>true, lease?: import('./db/runtime.ts').WorkerLease):()=>void {
   let busy=false,offset=0,stopped=false;
   const run=async()=>{
     if (busy || stopped) return; busy=true;
+    let release: (() => Promise<void>) | null = null;
     try {
       if (!(await enabled())) return;
+      if (lease) {
+        release = await lease.acquire(Math.max(90_000, timing.everyMs * 2));
+        if (!release) return;
+      }
       const owners=await store.owners(); if (!owners.length) return;
       let jobs=0;
       for (let n=0;n<owners.length && n<100 && jobs<20 && !stopped;n++) {
@@ -160,7 +165,7 @@ export function startWatchWorker(store: NonNullable<ToolContext['experiences']>,
       }
       offset=(offset+1)%owners.length;
     } catch (error) { log.warn('watch.worker_failed',{code:isAppError(error)?error.code:'internal'}); }
-    finally { busy=false; }
+    finally { if (release) { try { await release(); } catch { /* lease expires */ } } busy=false; }
   };
   const first=setTimeout(()=>void run(),timing.firstAfterMs),every=setInterval(()=>void run(),timing.everyMs); first.unref(); every.unref();
   return ()=>{stopped=true;clearTimeout(first);clearInterval(every);};

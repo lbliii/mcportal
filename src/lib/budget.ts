@@ -1,9 +1,12 @@
 /**
  * Per-user usage budget for the hosted server. Tools cost units roughly in
  * proportion to the outbound work they cause (find_source probes several URLs;
- * reading the profile fetches nothing); each tool declares its cost in its ToolDef. Each user gets a per-minute burst allowance and a
- * daily allowance, and all users share a global daily cap so one busy day can't
- * run up the hosting bill. Fixed windows, in memory: one instance, resets on deploy.
+ * reading the profile fetches nothing); each tool declares its cost in its ToolDef.
+ * Each user gets a per-minute burst allowance and a daily allowance, and all users
+ * share a global daily cap so one busy day can't run up the hosting bill.
+ *
+ * Uses in-memory fixed windows locally and Postgres-backed atomic windows (PgUsageBudget)
+ * when DATABASE_URL is set, so multiple instances enforce one shared budget.
  */
 
 export interface BudgetLimits {
@@ -14,14 +17,28 @@ export interface BudgetLimits {
 
 export const DEFAULT_LIMITS: BudgetLimits = { perMinute: 120, perDay: 3000, globalPerDay: 60_000 };
 
-const MINUTE = 60_000;
-const DAY = 86_400_000;
+export const MINUTE_MS = 60_000;
+export const DAY_MS = 86_400_000;
 
 interface Window { used: number; resetAt: number }
 
 export type BudgetVerdict = { ok: true } | { ok: false; scope: 'minute' | 'day' | 'global'; retryAfterSeconds: number };
 
-export class UsageBudget {
+export interface BudgetSnapshot {
+  limits: BudgetLimits;
+  global: { used: number; resetsAt: string };
+  /** The heaviest users today, most first. */
+  today: Array<{ userId: string; used: number }>;
+}
+
+export interface BudgetStore {
+  readonly limits: BudgetLimits;
+  take(userId: string, cost: number): BudgetVerdict | Promise<BudgetVerdict>;
+  snapshot(top?: number): BudgetSnapshot | Promise<BudgetSnapshot>;
+  prune?: () => Promise<number>;
+}
+
+export class UsageBudget implements BudgetStore {
   private minute = new Map<string, Window>();
   private day = new Map<string, Window>();
   private global: Window = { used: 0, resetAt: 0 };
@@ -47,7 +64,7 @@ export class UsageBudget {
   /** Where usage stands now, for the admin page. */
   snapshot(top = 20): BudgetSnapshot {
     const now = this.now();
-    const global = this.global.resetAt > now ? this.global : { used: 0, resetAt: now + DAY };
+    const global = this.global.resetAt > now ? this.global : { used: 0, resetAt: now + DAY_MS };
     const today = [...this.day].filter(([, w]) => w.resetAt > now).map(([userId, w]) => ({ userId, used: w.used })).sort((a, b) => b.used - a.used).slice(0, top);
     return { limits: { ...this.limits }, global: { used: global.used, resetsAt: new Date(global.resetAt).toISOString() }, today };
   }
@@ -55,9 +72,9 @@ export class UsageBudget {
   /** Charge `cost` to `userId`, or refuse without charging anything. */
   take(userId: string, cost: number): BudgetVerdict {
     const now = this.now();
-    if (this.global.resetAt <= now) this.global = { used: 0, resetAt: now + DAY };
-    const m = this.window(this.minute, userId, MINUTE);
-    const d = this.window(this.day, userId, DAY);
+    if (this.global.resetAt <= now) this.global = { used: 0, resetAt: now + DAY_MS };
+    const m = this.window(this.minute, userId, MINUTE_MS);
+    const d = this.window(this.day, userId, DAY_MS);
     const wait = (w: Window) => Math.max(1, Math.ceil((w.resetAt - now) / 1000));
     if (this.global.used + cost > this.limits.globalPerDay) return { ok: false, scope: 'global', retryAfterSeconds: wait(this.global) };
     if (d.used + cost > this.limits.perDay) return { ok: false, scope: 'day', retryAfterSeconds: wait(d) };
@@ -67,13 +84,6 @@ export class UsageBudget {
     this.global.used += cost;
     return { ok: true };
   }
-}
-
-export interface BudgetSnapshot {
-  limits: BudgetLimits;
-  global: { used: number; resetsAt: string };
-  /** The heaviest users today, most first. */
-  today: Array<{ userId: string; used: number }>;
 }
 
 export function budgetMessage(v: Exclude<BudgetVerdict, { ok: true }>): string {

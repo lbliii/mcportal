@@ -22,7 +22,8 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { AppError, errorCode, errorStack, type ErrorCode } from '../lib/errors.ts';
 import { safeEqual, secretToken, sha256Url } from '../lib/ids.ts';
 import { processLogger } from '../lib/log.ts';
-import { RateLimiter } from '../lib/rate-limit.ts';
+import { RateLimiter, type RateLimiterFactory, type RateLimitStore } from '../lib/rate-limit.ts';
+import { MemoryPendingAuthStore, type OAuthTxn, type PendingAuthStore } from './pending.ts';
 import { cookies, escapeHtml, readBody, redirect, sendHtml, sendJson } from '../lib/web.ts';
 import { handshake, page } from '../page.ts';
 import { clean } from '../lib/text.ts';
@@ -35,8 +36,9 @@ export const SCOPE = 'mcportal';
 const TXN_TTL_MS = 10 * 60 * 1000;
 const CODE_TTL_MS = 5 * 60 * 1000;
 const MAX_TXNS = 2000;
-const MAX_CODES = 2000;
 const MAX_CIMD = 200;
+const CIMD_MAX_REDIRECT_URIS = 20;
+const TOKEN_HEADERS = { 'cache-control': 'no-store', pragma: 'no-cache' };
 
 export interface OAuthConfig {
   publicUrl: string;
@@ -45,26 +47,6 @@ export interface OAuthConfig {
   allowedGithubUsers: string[];
   /** Trust the last X-Forwarded-For hop for per-IP limits (true behind Railway's proxy). */
   trustProxy?: boolean;
-}
-
-interface Txn {
-  clientId: string;
-  clientName: string;
-  redirectUri: string;
-  state?: string;
-  codeChallenge: string;
-  resource: string;
-  browserKey: string;
-  decided: boolean;
-  expiresAt: number;
-}
-
-interface Code extends Identity {
-  clientId: string;
-  redirectUri: string;
-  codeChallenge: string;
-  resource: string;
-  expiresAt: number;
 }
 
 interface ClientInfo {
@@ -164,26 +146,33 @@ export class OAuthServer {
   private accounts: Accounts;
   private fetcher: Fetcher;
   private now: () => number;
-  private txns = new Map<string, Txn>();
-  private githubStates = new Map<string, string>();
+  private pending: PendingAuthStore;
   /** Sign-ins started by server pages (e.g. /admin), keyed by GitHub state. */
   private pageSignIns = new Map<string, { browser: string; expiresAt: number; done: PageSignInHandler }>();
-  private codes = new Map<string, Code>();
   private cimdCache = new Map<string, { info: ClientInfo; expiresAt: number }>();
-  private limits: { register: RateLimiter; registerGlobal: RateLimiter; authorize: RateLimiter; token: RateLimiter };
+  private limits: { register: RateLimitStore; registerGlobal: RateLimitStore; authorize: RateLimitStore; token: RateLimitStore };
 
-  constructor(config: OAuthConfig, store: AuthStore, fetcher: Fetcher, now: () => number = Date.now, accounts?: Accounts) {
+  constructor(
+    config: OAuthConfig,
+    store: AuthStore,
+    fetcher: Fetcher,
+    now: () => number = Date.now,
+    accounts?: Accounts,
+    runtime?: { pending?: PendingAuthStore | undefined; rateLimiterFactory?: RateLimiterFactory | undefined },
+  ) {
     this.config = config;
     this.store = store;
     this.fetcher = fetcher;
     this.now = now;
+    this.pending = runtime?.pending ?? new MemoryPendingAuthStore();
     // Without an accounts store, the allowlist alone decides (empty = anyone), as before accounts existed.
     this.accounts = accounts ?? new Accounts(memoryPersistence(), makeBootstrap([], config.allowedGithubUsers), now);
+    const makeLimit: RateLimiterFactory = runtime?.rateLimiterFactory ?? ((_name, limit, windowMs) => new RateLimiter(limit, windowMs, now));
     this.limits = {
-      register: new RateLimiter(10, 60 * 60 * 1000, now),
-      registerGlobal: new RateLimiter(200, 60 * 60 * 1000, now),
-      authorize: new RateLimiter(60, 10 * 60 * 1000, now),
-      token: new RateLimiter(120, 10 * 60 * 1000, now),
+      register: makeLimit('oauth:register', 10, 60 * 60 * 1000),
+      registerGlobal: makeLimit('oauth:register-global', 200, 60 * 60 * 1000),
+      authorize: makeLimit('oauth:authorize', 60, 10 * 60 * 1000),
+      token: makeLimit('oauth:token', 120, 10 * 60 * 1000),
     };
   }
 
@@ -210,6 +199,9 @@ export class OAuthServer {
       scopes_supported: [SCOPE],
       bearer_methods_supported: ['header'],
       resource_name: 'MCPortal',
+      resource_documentation: `${this.config.publicUrl}/`,
+      resource_policy_uri: `${this.config.publicUrl}/privacy`,
+      resource_tos_uri: `${this.config.publicUrl}/terms`,
     };
   }
 
@@ -237,9 +229,11 @@ export class OAuthServer {
   }
 
   /** Sign a user out everywhere (account deletion). */
-  /** Retention: drop expired tokens and clients nobody has used in 180 days. */
-  pruneStored(): Promise<void> {
-    return this.store.prune();
+  /** Retention: drop expired tokens, pending sign-ins, rate limits and idle clients. */
+  async pruneStored(): Promise<void> {
+    await this.store.prune();
+    await this.pending.prune(this.now());
+    await this.limits.register.prune?.();
   }
 
   revokeUser(userId: string): Promise<number> {
@@ -269,9 +263,7 @@ export class OAuthServer {
 
   private prune(): void {
     const now = this.now();
-    for (const [k, v] of this.txns) if (v.expiresAt <= now) this.txns.delete(k);
-    for (const [k, v] of this.codes) if (v.expiresAt <= now) this.codes.delete(k);
-    for (const [k, id] of this.githubStates) if (!this.txns.has(id)) this.githubStates.delete(k);
+    for (const [k, v] of this.pageSignIns) if (v.expiresAt <= now) this.pageSignIns.delete(k);
     for (const [k, v] of this.cimdCache) if (v.expiresAt <= now) this.cimdCache.delete(k);
   }
 
@@ -284,14 +276,14 @@ export class OAuthServer {
       let doc: Record<string, unknown>;
       try {
         // No redirects: the document must be served at exactly the client_id URL.
-        const res = await this.fetcher(clientId, { maxBytes: 16 * 1024, maxRedirects: 0, headers: { accept: 'application/json' }, timeoutMs: 5000 });
+        const res = await this.fetcher(clientId, { maxBytes: 64 * 1024, maxRedirects: 0, headers: { accept: 'application/json' }, timeoutMs: 5000 });
         if (res.status !== 200 || !/json/i.test(res.contentType)) throw new Error('not a JSON document');
         doc = JSON.parse(res.text) as Record<string, unknown>;
       } catch {
         throw new OAuthError('invalid_client', 'Could not load the client metadata document');
       }
       if (doc.client_id !== clientId || !Array.isArray(doc.redirect_uris)) throw new OAuthError('invalid_client', 'Client metadata document is invalid');
-      const redirectUris = doc.redirect_uris.filter((u): u is string => typeof u === 'string' && isAllowedRedirectUri(u)).slice(0, CLIENT_LIMITS.redirectUris);
+      const redirectUris = doc.redirect_uris.filter((u): u is string => typeof u === 'string' && isAllowedRedirectUri(u)).slice(0, CIMD_MAX_REDIRECT_URIS);
       const info = { clientId, clientName: clean(doc.client_name, 80) || new URL(clientId).host, redirectUris };
       setLimited(this.cimdCache, clientId, { info, expiresAt: this.now() + 10 * 60 * 1000 }, MAX_CIMD);
       return info;
@@ -337,7 +329,7 @@ export class OAuthServer {
   }
 
   private async register(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!this.limits.register.take(this.clientIp(req)) || !this.limits.registerGlobal.take('*')) {
+    if (!(await this.limits.register.take(this.clientIp(req))) || !(await this.limits.registerGlobal.take('*'))) {
       throw new OAuthError('slow_down', 'Too many registrations, try again later', 429);
     }
     const body = await readForm(req);
@@ -376,7 +368,7 @@ export class OAuthServer {
 
   /** Validate the request and show MCPortal's consent screen. Errors here never redirect. */
   private async authorizeStart(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
-    if (!this.limits.authorize.take(this.clientIp(req))) throw new OAuthError('slow_down', 'Too many sign-in attempts, try again in a few minutes', 429);
+    if (!(await this.limits.authorize.take(this.clientIp(req)))) throw new OAuthError('slow_down', 'Too many sign-in attempts, try again in a few minutes', 429);
     const q = url.searchParams;
     const client = await this.resolveClient(q.get('client_id') ?? '');
     const redirectUri = q.get('redirect_uri') ?? (client.redirectUris.length === 1 ? client.redirectUris[0]! : '');
@@ -392,12 +384,17 @@ export class OAuthServer {
 
     const txnId = secretToken(24);
     const browserSecret = secretToken(24);
-    setLimited(
-      this.txns,
-      txnId,
-      { clientId: client.clientId, clientName: client.clientName, redirectUri, ...(state !== undefined ? { state } : {}), codeChallenge: challenge, resource, browserKey: sha256Url(browserSecret), decided: false, expiresAt: this.now() + TXN_TTL_MS },
-      MAX_TXNS,
-    );
+    await this.pending.putTxn(txnId, {
+      clientId: client.clientId,
+      clientName: client.clientName,
+      redirectUri,
+      ...(state !== undefined ? { state } : {}),
+      codeChallenge: challenge,
+      resource,
+      browserKey: sha256Url(browserSecret),
+      decided: false,
+      expiresAt: this.now() + TXN_TTL_MS,
+    });
     const cookie = `${this.cookieName}=${browserSecret}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${TXN_TTL_MS / 1000}${this.secure ? '; Secure' : ''}`;
     const redirectHost = new URL(redirectUri).host;
     sendHtml(
@@ -422,7 +419,7 @@ ${handshake(client.clientName)}
   }
 
   /** The consent POST must come from our own page, in the same browser that loaded it. */
-  private assertSameBrowser(req: IncomingMessage, txn: Txn, checkOrigin: boolean): void {
+  private assertSameBrowser(req: IncomingMessage, txn: OAuthTxn, checkOrigin: boolean): void {
     if (checkOrigin) {
       const site = req.headers['sec-fetch-site'];
       if (site && site !== 'same-origin') throw new OAuthError('access_denied', 'Cross-site request refused', 403);
@@ -438,12 +435,13 @@ ${handshake(client.clientName)}
   private async authorizeDecision(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const body = await readForm(req);
     const txnId = body.txn ?? '';
-    const txn = this.txns.get(txnId);
-    if (!txn || txn.expiresAt <= this.now() || txn.decided) throw new OAuthError('invalid_request', 'This sign-in link has expired. Start again from your app.');
-    this.assertSameBrowser(req, txn, true);
-    txn.decided = true; // single decision per consent screen
+    const existing = await this.pending.getTxn(txnId, this.now());
+    if (!existing || existing.decided) throw new OAuthError('invalid_request', 'This sign-in link has expired. Start again from your app.');
+    this.assertSameBrowser(req, existing, true);
+    const txn = await this.pending.claimTxnDecision(txnId, this.now());
+    if (!txn) throw new OAuthError('invalid_request', 'This sign-in link has expired. Start again from your app.');
     if (body.decision !== 'approve') {
-      this.txns.delete(txnId);
+      await this.pending.deleteTxn(txnId);
       const target = new URL(txn.redirectUri);
       target.searchParams.set('error', 'access_denied');
       target.searchParams.set('error_description', 'You cancelled the MCPortal consent screen. Start again and choose Continue with GitHub to connect this computer.');
@@ -452,7 +450,7 @@ ${handshake(client.clientName)}
       return redirect(res, target.href);
     }
     const ghState = secretToken(24);
-    this.githubStates.set(ghState, txnId);
+    await this.pending.putGithubState(ghState, txnId, txn.expiresAt);
     redirect(res, githubAuthorizeUrl(this.config.github, `${this.config.publicUrl}/oauth/callback`, ghState, { allowSignup: true }));
   }
 
@@ -492,11 +490,9 @@ ${handshake(client.clientName)}
   private async githubCallback(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const ghState = url.searchParams.get('state') ?? '';
     if (ghState.startsWith('pg_')) return this.pageCallback(req, res, url, ghState);
-    const txnId = this.githubStates.get(ghState);
-    this.githubStates.delete(ghState);
-    const txn = txnId ? this.txns.get(txnId) : undefined;
-    if (!txn || !txnId || txn.expiresAt <= this.now()) throw new OAuthError('invalid_request', 'This sign-in link has expired. Start again from your app.');
-    this.txns.delete(txnId);
+    const txnId = await this.pending.consumeGithubState(ghState, this.now());
+    const txn = txnId ? await this.pending.consumeTxn(txnId, this.now()) : undefined;
+    if (!txn || !txnId) throw new OAuthError('invalid_request', 'This sign-in link has expired. Start again from your app.');
     this.assertSameBrowser(req, txn, false);
     const clearCookie = { 'set-cookie': `${this.cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${this.secure ? '; Secure' : ''}` };
     const toClient = (params: Record<string, string>) => {
@@ -523,12 +519,14 @@ ${handshake(client.clientName)}
       return toClient({ error: 'access_denied', error_description: why });
     }
     const code = secretToken(32);
-    setLimited(
-      this.codes,
-      code,
-      { ...identity, clientId: txn.clientId, redirectUri: txn.redirectUri, codeChallenge: txn.codeChallenge, resource: txn.resource, expiresAt: this.now() + CODE_TTL_MS },
-      MAX_CODES,
-    );
+    await this.pending.putCode(code, {
+      ...identity,
+      clientId: txn.clientId,
+      redirectUri: txn.redirectUri,
+      codeChallenge: txn.codeChallenge,
+      resource: txn.resource,
+      expiresAt: this.now() + CODE_TTL_MS,
+    });
     toClient({ code });
   }
 
@@ -543,7 +541,7 @@ ${handshake(client.clientName)}
    * it was issued to client_id. Always 200, so it can't be used to test tokens.
    */
   private async revoke(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!this.limits.token.take(this.clientIp(req))) throw new OAuthError('slow_down', 'Too many token requests', 429);
+    if (!(await this.limits.token.take(this.clientIp(req)))) throw new OAuthError('slow_down', 'Too many token requests', 429);
     const body = await readForm(req);
     if (body.token && body.client_id) await this.store.revokeToken(body.token, body.client_id);
     sendJson(res, 200, {}, CORS);
@@ -559,13 +557,12 @@ ${handshake(client.clientName)}
   }
 
   private async token(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    if (!this.limits.token.take(this.clientIp(req))) throw new OAuthError('slow_down', 'Too many token requests', 429);
+    if (!(await this.limits.token.take(this.clientIp(req)))) throw new OAuthError('slow_down', 'Too many token requests', 429);
     const body = await readForm(req);
     const clientId = body.client_id ?? '';
     if (body.grant_type === 'authorization_code') {
-      const code = this.codes.get(body.code ?? '');
-      this.codes.delete(body.code ?? ''); // single use, even on failure
-      if (!code || code.expiresAt <= this.now()) throw new OAuthError('invalid_grant', 'Authorization code is invalid or expired');
+      const code = await this.pending.consumeCode(body.code ?? '', this.now());
+      if (!code) throw new OAuthError('invalid_grant', 'Authorization code is invalid or expired');
       if (code.clientId !== clientId) throw new OAuthError('invalid_grant', 'Code was issued to a different client');
       if (code.redirectUri !== (body.redirect_uri ?? '')) throw new OAuthError('invalid_grant', 'redirect_uri does not match');
       const verifier = body.code_verifier ?? '';
@@ -576,12 +573,12 @@ ${handshake(client.clientName)}
       if (!this.isAllowed(code)) throw new OAuthError('invalid_grant', 'This MCPortal server is private');
       if (!/^https:\/\//i.test(clientId)) await this.store.touchClient(clientId);
       const identity: Identity = { userId: code.userId, githubId: code.githubId, login: code.login };
-      return sendJson(res, 200, await this.store.issueTokens(identity, clientId, code.resource, SCOPE), CORS);
+      return sendJson(res, 200, await this.store.issueTokens(identity, clientId, code.resource, SCOPE), { ...CORS, ...TOKEN_HEADERS });
     }
     if (body.grant_type === 'refresh_token') {
       const tokens = await this.store.rotateRefresh(body.refresh_token ?? '', clientId, (r: TokenRecord) => this.isAllowed(r));
       if (!tokens) throw new OAuthError('invalid_grant', 'Refresh token is invalid or expired');
-      return sendJson(res, 200, tokens, CORS);
+      return sendJson(res, 200, tokens, { ...CORS, ...TOKEN_HEADERS });
     }
     throw new OAuthError('unsupported_grant_type', 'Use authorization_code or refresh_token');
   }

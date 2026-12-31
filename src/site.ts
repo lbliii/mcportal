@@ -297,7 +297,7 @@ function privacy(site: SiteConfig): string {
 <tr><td><b>Sign-in tokens:</b> stored only as one-way hashes, with the app that asked for them (for example, Claude). An app's registration records the name it gives, which for MCPortal on your own computer includes the computer's name</td><td>To keep you signed in</td><td>Access tokens 1 hour; refresh tokens 30 days. An app registration nobody is signed in with is deleted after 180 days unused, and the ones only you used are deleted with your account</td></tr>
 <tr><td><b>Invites and the admin audit log:</b> who invited whom, accounts being created and deleted, and suspensions or reinstatements with a short reason</td><td>To run invites and keep a record of admin actions</td><td>Log entries for a year at most (and only the newest 2,000). Invites nobody used lapse after 90 days. If you delete your account, its entries no longer say whose they were</td></tr>
 </table>
-<p>Usage counters (for rate limits), admin sessions and sign-in attempts in progress are held in memory only and are gone when the server restarts. Your IP address is used for rate limiting in memory and isn't stored.</p>
+<p>Short-lived sign-in attempts (up to 10 minutes), usage counters (up to 24 hours) and rate-limit windows (up to 1 hour) are kept only until their window expires and pruned automatically; admin and account browser sessions live in memory only and are gone when the server restarts.</p>
 
 <h2>Signing in with GitHub</h2>
 <p>MCPortal uses GitHub to read your public user ID and login once, when you sign in. It then discards the GitHub token. MCPortal's sign-in does not read your private repositories or email.</p>

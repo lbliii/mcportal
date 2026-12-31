@@ -21,7 +21,10 @@ import { buildExport, deliverToFile, describeImport, EXPORT_FORMATS, importExpor
 import type { PublicProfiles } from './public-profiles.ts';
 import type { Social } from './social.ts';
 import { DEFAULT_SUPPORT_URL, serveSite, type SiteConfig } from './site.ts';
-import { budgetMessage, limitsFromEnv, UsageBudget, type BudgetLimits } from './lib/budget.ts';
+import { budgetMessage, limitsFromEnv, UsageBudget, type BudgetLimits, type BudgetStore } from './lib/budget.ts';
+import type { PendingAuthStore } from './auth/pending.ts';
+import type { RateLimiterFactory } from './lib/rate-limit.ts';
+import type { WorkerLease } from './db/runtime.ts';
 import { authorize, localActor } from './access.ts';
 import type { TtlCache } from './lib/cache.ts';
 import { isLoopbackHost } from './lib/ip.ts';
@@ -101,7 +104,10 @@ export interface AppDeps {
   cache: TtlCache;
   log?: Logger | undefined;
   now?: (() => number) | undefined;
-  budget?: UsageBudget | undefined;
+  budget?: BudgetStore | undefined;
+  pendingAuth?: PendingAuthStore | undefined;
+  rateLimiterFactory?: RateLimiterFactory | undefined;
+  watchLease?: WorkerLease | undefined;
   /** Where OAuth state persists; defaults to auth.json in the data directory. */
   authPersistence?: AuthPersistence | undefined;
   /** Accounts, invites and roles; defaults to accounts.json in the data directory with bootstrap from the env. */
@@ -231,13 +237,14 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
         deps.fetcher,
         deps.now,
         accounts,
+        { pending: deps.pendingAuth, rateLimiterFactory: deps.rateLimiterFactory },
       )
     : undefined;
 
   // The admin page needs GitHub sign-in; without it, admins use the `mcportal admin` CLI.
   const budget = deps.budget ?? new UsageBudget(config.limits ?? {}, deps.now);
   const metrics = new ToolMetrics(deps.now);
-  const admin = oauth ? new AdminPanel(accounts, oauth, config.publicUrl, deps.now, { social: oauth && deps.publicProfiles ? deps.social : undefined, profiles: deps.publicProfiles, budget, metrics }) : undefined;
+  const admin = oauth ? new AdminPanel(accounts, oauth, config.publicUrl, deps.now, { social: oauth && deps.publicProfiles ? deps.social : undefined, profiles: deps.publicProfiles, budget, metrics, cache: deps.cache }) : undefined;
   const health = healthCheck(deps, log);
   const site: SiteConfig = { supportUrl: DEFAULT_SUPPORT_URL, ...config.site, publicUrl: config.publicUrl, inviteOnly: Boolean(oauth) && !accounts.openSignup };
   const watchStore = deps.watchStore ?? new FileWatchStore(config.dataDir);
@@ -252,9 +259,9 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
   const publicProfiles = oauth ? deps.publicProfiles : undefined;
   const social = oauth && publicProfiles ? deps.social : undefined;
   // The account page needs GitHub sign-in; without it, exports are written to the data directory.
-  const account = oauth ? new AccountPage({ accounts, oauth, store: deps.store, watchStore, reading, handoffs, seen, editions, clips, collections, experiences, publicProfiles, social, images: { fetcher: deps.fetcher, cache: deps.cache }, publicUrl: config.publicUrl, log, now: deps.now, trustProxy: config.trustProxy }) : undefined;
+  const account = oauth ? new AccountPage({ accounts, oauth, store: deps.store, watchStore, reading, handoffs, seen, editions, clips, collections, experiences, publicProfiles, social, images: { fetcher: deps.fetcher, cache: deps.cache }, publicUrl: config.publicUrl, log, now: deps.now, trustProxy: config.trustProxy, rateLimiterFactory: deps.rateLimiterFactory }) : undefined;
   // Retention on a schedule: what's kept only for a while goes even on a quiet server.
-  const stopHousekeeping = startHousekeeping(retentionTasks({ handoffs, editions, experiences, social, accounts, oauth }), log);
+  const stopHousekeeping = startHousekeeping(retentionTasks({ handoffs, editions, experiences, social, accounts, oauth, budget }), log);
   const context = (userId: string, reqLog: Logger): ToolContext => ({
     log: reqLog.child(actorLogFields(userId, accounts.actor(userId))),
     store: deps.store, watchStore, reading, handoffs, seen, editions, clips, collections, experiences, publicProfiles, social, fetcher: deps.fetcher, cache: deps.cache, userId, watches, budget, metrics, actor: accounts.actor(userId),
@@ -327,7 +334,7 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
       const action = url.pathname === API_EXPORT_PATH ? 'read' : 'write';
       const decision = authorize(ctx.actor ?? localActor(userId), action, { ownerId: userId });
       if (!decision.ok) return json(403, { error: 'forbidden', error_description: decision.reason });
-      const verdict = budget.take(userId, action === 'read' ? 5 : 20);
+      const verdict = await budget.take(userId, action === 'read' ? 5 : 20);
       if (!verdict.ok) return json(429, { error: 'rate_limited', error_description: budgetMessage(verdict) }, { 'retry-after': String(verdict.retryAfterSeconds) });
       if (url.pathname === API_EXPORT_PATH) {
         const format = url.searchParams.get('format') ?? 'mcportal';
@@ -377,11 +384,23 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
       return send(res, 200, JSON.stringify(compatibilityMetadata(config.publicUrl)), 'application/json');
     }
     const origin = req.headers.origin;
+    let mcpCors: Record<string, string> = {};
     if (origin && (url.pathname === '/mcp' || url.pathname.startsWith('/api/'))) {
       const originHost = hostnameOf(origin.replace(/^[a-z]+:\/\//i, ''));
       if (!config.allowedOrigins.includes(origin) && !(originHost && config.allowedHosts.includes(originHost))) {
         return send(res, 403, JSON.stringify(rpcError(null, RPC.invalidRequest, 'Origin not allowed')));
       }
+      mcpCors = {
+        'access-control-allow-origin': origin,
+        'access-control-allow-methods': 'POST, OPTIONS',
+        'access-control-allow-headers': 'authorization, content-type, mcp-protocol-version',
+        vary: 'Origin',
+      };
+    }
+    if (req.method === 'OPTIONS' && url.pathname === '/mcp') {
+      res.writeHead(204, mcpCors);
+      res.end();
+      return;
     }
     if (oauth && (await oauth.handle(req, res, url))) return;
     if (admin && (await admin.handle(req, res, url))) return;
@@ -411,7 +430,10 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
       return sendError(res, 404, 'not_found', 'Not found');
     }
     const userId = await authenticate(req);
-    if (!userId) return unauthorized(res);
+    if (!userId) {
+      for (const [k, v] of Object.entries(mcpCors)) res.setHeader(k, v);
+      return unauthorized(res);
+    }
     if (req.method !== 'POST') {
       // Stateless server: no server-initiated SSE stream and no sessions to delete.
       return send(res, 405, JSON.stringify(rpcError(null, RPC.invalidRequest, 'Method not allowed')), 'application/json', { allow: 'POST' });
@@ -427,11 +449,11 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
     const local = deps.session && !oauth && !config.staticToken && config.allowUnauthenticated && isLoopbackHost(config.host);
     const response = await handlePayload(payload, local ? { ...(await deps.session!.context()), log: reqLog } : context(userId, reqLog));
     if (response === null) {
-      res.writeHead(202);
+      res.writeHead(202, mcpCors);
       res.end();
       return;
     }
-    return send(res, 200, JSON.stringify(response));
+    return send(res, 200, JSON.stringify(response), 'application/json', mcpCors);
   }
 
   const server = createServer((req, res) => {
@@ -460,7 +482,7 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
   server.on('clientError', (_error, socket) => {
     if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
   });
-  const stopWatches = startWatchWorker(experiences, owner => context(owner, log), log, undefined, async () => !(await deps.session?.isLinked()));
+  const stopWatches = startWatchWorker(experiences, owner => context(owner, log), log, undefined, async () => !(await deps.session?.isLinked()), deps.watchLease);
   server.on('close', stopWatches);
   server.on('close', stopHousekeeping);
   const activityTimer = setInterval(() => metrics.flushActivity(log), ACTIVITY_INTERVAL_MS);

@@ -127,7 +127,9 @@ docker run -p 8787:8787 -v mcportal-data:/data \
 
 The image listens on `0.0.0.0:8787` and stores files in `/data`. It refuses to start on a public interface without auth (OAuth or `MCPORTAL_TOKEN`). Outside Railway, set `MCPORTAL_PUBLIC_URL` to the address people reach it at, and put it behind a proxy that terminates HTTPS.
 
-Run one instance. Pending sign-ins and authorization codes live in memory, so two replicas would lose each other's sign-ins.
+With Postgres (`DATABASE_URL` set), you can run multiple instances behind a load balancer. Pending OAuth sign-ins and authorization codes, usage budgets, and rate limiters are stored atomically in Postgres, and the background watch worker coordinates via a Postgres lease so only one replica runs a pass at a time.
+
+Each instance keeps its own bounded in-process fetch cache (48 MB) to avoid database write churn and keep synchronous cache reads fast; browser sessions for `/admin` and `/account` remain per-instance (users simply sign in again if routed to another replica). With file-backed storage (no `DATABASE_URL`), run a single instance.
 
 ## Next
 

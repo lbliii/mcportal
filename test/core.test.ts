@@ -109,7 +109,7 @@ test('resources/read serves the self-contained room app', async () => {
 
   // The same CSP (no external origins) on the listing, so hosts can review it when they connect.
   const listed = ((await rpc(ctx(), 'resources/list')).result as any).resources[0];
-  assert.deepEqual(listed._meta.ui.csp, { connectDomains: [], resourceDomains: [] });
+  assert.deepEqual(listed._meta.ui.csp, { connectDomains: [], resourceDomains: [], frameDomains: [], baseUriDomains: [] });
   assert.deepEqual(listed._meta.ui, content._meta.ui);
 });
 

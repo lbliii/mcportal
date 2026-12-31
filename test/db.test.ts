@@ -337,3 +337,52 @@ test('db: reading sessions and watch leases survive instances, CAS protects chan
     await one.deleteAll('a');assert.equal((await two.get('a')).state.watches.length,0);
   } finally { await rm(dir,{recursive:true,force:true});  }
 });
+
+test('pg multi-instance runtime: pending OAuth, shared budget, rate limiter and worker lease', { skip }, async () => {
+  const { PgPendingAuthStore, PgUsageBudget, PgRateLimiter, PgLease } = await import('../src/db.ts');
+  const now = () => 1_700_000_000_000;
+
+  // Two instances sharing pending OAuth store
+  const pendingA = new PgPendingAuthStore(db);
+  const pendingB = new PgPendingAuthStore(db);
+  await pendingA.putTxn('t1', {
+    clientId: 'c1', clientName: 'App', redirectUri: 'https://app.example/cb',
+    codeChallenge: 'x'.repeat(43), resource: 'https://mcportal.example/mcp',
+    browserKey: 'bk', decided: false, expiresAt: now() + 60_000,
+  });
+  const [claimA, claimB] = await Promise.all([pendingA.claimTxnDecision('t1', now()), pendingB.claimTxnDecision('t1', now())]);
+  assert.equal([claimA, claimB].filter(Boolean).length, 1);
+
+  await pendingA.putCode('code-1', {
+    userId: 'u1', githubId: 1, login: 'l', clientId: 'c1',
+    redirectUri: 'https://app.example/cb', codeChallenge: 'x'.repeat(43),
+    resource: 'https://mcportal.example/mcp', expiresAt: now() + 60_000,
+  });
+  const [cA, cB] = await Promise.all([pendingA.consumeCode('code-1', now()), pendingB.consumeCode('code-1', now())]);
+  assert.equal([cA, cB].filter(Boolean).length, 1);
+
+  // Two instances sharing usage budget
+  const budA = new PgUsageBudget(db, { perMinute: 5, perDay: 100, globalPerDay: 1000 }, now);
+  const budB = new PgUsageBudget(db, { perMinute: 5, perDay: 100, globalPerDay: 1000 }, now);
+  assert.equal((await budA.take('pg-u1', 3)).ok, true);
+  assert.equal((await budB.take('pg-u1', 2)).ok, true);
+  assert.equal((await budA.take('pg-u1', 1)).ok, false);
+
+  // Two instances sharing rate limiter
+  const rlA = new PgRateLimiter(db, 'test:bucket', 2, 60_000, now);
+  const rlB = new PgRateLimiter(db, 'test:bucket', 2, 60_000, now);
+  assert.equal(await rlA.take('1.2.3.4'), true);
+  assert.equal(await rlB.take('1.2.3.4'), true);
+  assert.equal(await rlA.take('1.2.3.4'), false);
+
+  // Two instances competing for worker lease
+  const leaseA = new PgLease(db, 'test-worker', { owner: 'a', now });
+  const leaseB = new PgLease(db, 'test-worker', { owner: 'b', now });
+  const relA = await leaseA.acquire(60_000);
+  assert.ok(relA);
+  assert.equal(await leaseB.acquire(60_000), null);
+  await relA();
+  const relB = await leaseB.acquire(60_000);
+  assert.ok(relB);
+  await relB();
+});

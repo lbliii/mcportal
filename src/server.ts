@@ -148,7 +148,7 @@ async function start(argv: string[]): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const { store, watchStore, reading, handoffs, seen, editions, clips, collections, experiences, authPersistence, accountsPersistence, profilesPersistence, social: socialStore, storage, checkStorage } = await openStorage(dataDir, log);
+  const { store, watchStore, reading, handoffs, seen, editions, clips, collections, experiences, authPersistence, accountsPersistence, profilesPersistence, social: socialStore, pendingAuth, makeBudget, rateLimiterFactory, watchLease, storage, checkStorage } = await openStorage(dataDir, log);
   const accounts = new Accounts(accountsPersistence, { ...bootstrapFromEnv(process.env) });
   await accounts.load();
   const suspended = (id: string) => accounts.actor(id).status !== 'active';
@@ -164,7 +164,8 @@ async function start(argv: string[]): Promise<void> {
     base: { fetcher, cache, log, deliver: (format) => deliverToFile(format, config.staticUser, { store, watchStore, reading, clips, collections, experiences }, dataDir) },
     hostedUrl: process.env.MCPORTAL_HOSTED_URL || undefined,
   }) : undefined;
-  const server = createApp(config, { store, watchStore, reading, handoffs, seen, editions, clips, collections, experiences, publicProfiles, social, fetcher, cache, log, authPersistence, storage, checkStorage, accounts, session });
+  const budget = makeBudget?.(config.limits);
+  const server = createApp(config, { store, watchStore, reading, handoffs, seen, editions, clips, collections, experiences, publicProfiles, social, fetcher, cache, log, authPersistence, budget, pendingAuth, rateLimiterFactory, watchLease, storage, checkStorage, accounts, session });
   server.listen(config.port, config.host, () => {
     const mode = config.github ? `GitHub OAuth${config.allowedGithubUsers.length ? ` (allowed: ${config.allowedGithubUsers.join(', ')})` : ' (any GitHub user)'}` : config.staticToken ? 'static token' : 'no auth (loopback only)';
     log.info('http.ready', { host: config.host, port: config.port, publicUrl: config.publicUrl, auth: mode, storage: storage === 'postgres' ? 'postgres' : dataDir });

@@ -47,7 +47,7 @@ export async function connect(url: string, options: { searchPath?: string } = {}
   return pool as unknown as Queryable;
 }
 
-export const SCHEMA_VERSION = '11';
+export const SCHEMA_VERSION = '12';
 
 export async function ensureSchema(db: Queryable): Promise<void> {
   await db.query(`CREATE TABLE IF NOT EXISTS mcportal_meta (key text PRIMARY KEY, value text NOT NULL)`);
@@ -141,6 +141,36 @@ export async function ensureSchema(db: Queryable): Promise<void> {
   await db.query(`UPDATE mcportal_shares SET root_id = data->'reblogOf'->>'root' WHERE root_id IS NULL AND data ? 'reblogOf'`);
   await db.query(`CREATE INDEX IF NOT EXISTS mcportal_shares_root_created ON mcportal_shares (root_id, created_at DESC) WHERE root_id IS NOT NULL`);
   await db.query(`CREATE UNIQUE INDEX IF NOT EXISTS mcportal_shares_one_reblog ON mcportal_shares (account_id, root_id) WHERE root_id IS NOT NULL`);
+  // v9: multi-instance runtime state (pending OAuth sign-ins/codes, shared usage budgets, rate limiters, worker leases).
+  await db.query(`CREATE TABLE IF NOT EXISTS mcportal_oauth_pending (
+    kind text NOT NULL,
+    id text NOT NULL,
+    data jsonb NOT NULL,
+    expires_at timestamptz NOT NULL,
+    PRIMARY KEY (kind, id)
+  )`);
+  await db.query(`CREATE INDEX IF NOT EXISTS mcportal_oauth_pending_expires ON mcportal_oauth_pending (expires_at)`);
+  await db.query(`CREATE TABLE IF NOT EXISTS mcportal_budget_windows (
+    scope text NOT NULL,
+    bucket_key text NOT NULL,
+    used integer NOT NULL,
+    reset_at timestamptz NOT NULL,
+    PRIMARY KEY (scope, bucket_key)
+  )`);
+  await db.query(`CREATE INDEX IF NOT EXISTS mcportal_budget_windows_expires ON mcportal_budget_windows (reset_at)`);
+  await db.query(`CREATE TABLE IF NOT EXISTS mcportal_rate_limits (
+    bucket text NOT NULL,
+    key text NOT NULL,
+    count integer NOT NULL,
+    reset_at timestamptz NOT NULL,
+    PRIMARY KEY (bucket, key)
+  )`);
+  await db.query(`CREATE INDEX IF NOT EXISTS mcportal_rate_limits_expires ON mcportal_rate_limits (reset_at)`);
+  await db.query(`CREATE TABLE IF NOT EXISTS mcportal_leases (
+    name text PRIMARY KEY,
+    owner text NOT NULL,
+    expires_at timestamptz NOT NULL
+  )`);
   await db.query(
     `INSERT INTO mcportal_meta (key, value) VALUES ('schema_version', $1)
      ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value WHERE mcportal_meta.value::int < EXCLUDED.value::int`,

@@ -23,4 +23,5 @@ export { PgHandoffStore } from './db/handoffs.ts';
 export { PgSeenStore } from './db/seen.ts';
 export { PgEditionStore } from './db/editions.ts';
 export { pgAuthPersistence } from './db/auth.ts';
+export { PgPendingAuthStore, PgUsageBudget, PgRateLimiter, pgRateLimiterFactory, PgLease, type WorkerLease } from './db/runtime.ts';
 export { importFiles, importWatchFiles } from './db/import.ts';

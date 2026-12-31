@@ -46,6 +46,14 @@ Variable changes trigger their own deploy. To change several at once, set them w
 3. With a dedicated test account, sign in through your agent, open the room, save a link, and open `/account`.
 4. Run the external probe (below) from outside Railway.
 
+## Running multiple instances
+
+With Postgres (`DATABASE_URL`), MCPortal is safe to scale horizontally across replicas:
+
+- **Shared in Postgres:** OAuth clients/tokens, pending sign-in transactions and single-use authorization codes (`mcportal_oauth_pending`), per-minute/daily/global usage budgets (`mcportal_budget_windows`), OAuth and Space rate limiters (`mcportal_rate_limits`), and the background watch-worker lease (`mcportal_leases`).
+- **Per-instance by design:** The 48 MB in-process fetch cache (avoids Postgres WAL/write amplification for short-TTL public feeds and keeps synchronous `peek()` reads sub-millisecond; consider a shared Redis L2 only if running many replicas or hitting upstream API rate limits) and browser sessions for `/admin` and `/account`.
+- **Operational metrics:** Signed-in admins can read live user counts, cache hit rate, upstream fetch latency (p50/p95), shared budget usage, and per-tool latency (p50/p95) on `/admin` or as JSON at `GET /admin/metrics.json`.
+
 ## Monitor from outside
 
 `npm run ops:check` is a read-only probe. It reads `/health`, then makes authenticated `initialize` and `tools/list` requests. It doesn't open a room, fetch feeds or write data.
