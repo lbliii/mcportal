@@ -34,10 +34,8 @@ export interface PendingAuthStore {
   claimTxnDecision(id: string, now: number): Promise<OAuthTxn | undefined>;
   deleteTxn(id: string): Promise<void>;
   putGithubState(ghState: string, txnId: string, expiresAt: number): Promise<void>;
-  /** Atomically consume a GitHub callback state and return its txnId, or undefined. */
-  consumeGithubState(ghState: string, now: number): Promise<string | undefined>;
-  /** Atomically consume an unexpired txn on GitHub callback, or undefined. */
-  consumeTxn(id: string, now: number): Promise<OAuthTxn | undefined>;
+  /** Atomically consume a GitHub callback state and return its unexpired transaction, or undefined. */
+  consumeCallback(ghState: string, now: number): Promise<OAuthTxn | undefined>;
   putCode(code: string, record: OAuthCode): Promise<void>;
   /** Atomically consume a single-use authorization code, or undefined. */
   consumeCode(code: string, now: number): Promise<OAuthCode | undefined>;
@@ -83,16 +81,12 @@ export class MemoryPendingAuthStore implements PendingAuthStore {
     setLimited(this.githubStates, ghState, { txnId, expiresAt }, MAX_TXNS);
   }
 
-  async consumeGithubState(ghState: string, now: number): Promise<string | undefined> {
+  async consumeCallback(ghState: string, now: number): Promise<OAuthTxn | undefined> {
     const entry = this.githubStates.get(ghState);
     this.githubStates.delete(ghState);
     if (!entry || entry.expiresAt <= now) return undefined;
-    return entry.txnId;
-  }
-
-  async consumeTxn(id: string, now: number): Promise<OAuthTxn | undefined> {
-    const txn = this.txns.get(id);
-    this.txns.delete(id);
+    const txn = this.txns.get(entry.txnId);
+    this.txns.delete(entry.txnId);
     if (!txn || txn.expiresAt <= now) return undefined;
     return txn;
   }

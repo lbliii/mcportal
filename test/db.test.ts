@@ -361,6 +361,27 @@ test('pg multi-instance runtime: pending OAuth, shared budget, rate limiter and 
   const [cA, cB] = await Promise.all([pendingA.consumeCode('code-1', now()), pendingB.consumeCode('code-1', now())]);
   assert.equal([cA, cB].filter(Boolean).length, 1);
 
+  // Persisted pending sign-ins and codes are keyed by hashes; callback consumption is single-use.
+  const { sha256Hex } = await import('../src/lib/ids.ts');
+  await pendingA.putTxn('callback-txn', {
+    clientId: 'c1', clientName: 'App', redirectUri: 'https://app.example/cb',
+    codeChallenge: 'x'.repeat(43), resource: 'https://mcportal.example/mcp',
+    browserKey: 'bk', decided: true, expiresAt: now() + 60_000,
+  });
+  await pendingA.putGithubState('callback-state', 'callback-txn', now() + 60_000);
+  await pendingA.putCode('stored-code', {
+    userId: 'u1', githubId: 1, login: 'l', clientId: 'c1',
+    redirectUri: 'https://app.example/cb', codeChallenge: 'x'.repeat(43),
+    resource: 'https://mcportal.example/mcp', expiresAt: now() + 60_000,
+  });
+  const { rows: stored } = await db.query<{ id: string; data: unknown }>("SELECT id, data FROM mcportal_oauth_pending");
+  assert.ok(stored.some((r) => r.id === sha256Hex('stored-code')));
+  for (const secret of ['callback-txn', 'callback-state', 'stored-code']) {
+    assert.ok(!JSON.stringify(stored).includes('"' + secret + '"'));
+  }
+  const [cbA, cbB] = await Promise.all([pendingA.consumeCallback('callback-state', now()), pendingB.consumeCallback('callback-state', now())]);
+  assert.equal([cbA, cbB].filter(Boolean).length, 1);
+
   // Two instances sharing usage budget
   const budA = new PgUsageBudget(db, { perMinute: 5, perDay: 100, globalPerDay: 1000 }, now);
   const budB = new PgUsageBudget(db, { perMinute: 5, perDay: 100, globalPerDay: 1000 }, now);

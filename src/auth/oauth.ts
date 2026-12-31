@@ -490,9 +490,8 @@ ${handshake(client.clientName)}
   private async githubCallback(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const ghState = url.searchParams.get('state') ?? '';
     if (ghState.startsWith('pg_')) return this.pageCallback(req, res, url, ghState);
-    const txnId = await this.pending.consumeGithubState(ghState, this.now());
-    const txn = txnId ? await this.pending.consumeTxn(txnId, this.now()) : undefined;
-    if (!txn || !txnId) throw new OAuthError('invalid_request', 'This sign-in link has expired. Start again from your app.');
+    const txn = await this.pending.consumeCallback(ghState, this.now());
+    if (!txn) throw new OAuthError('invalid_request', 'This sign-in link has expired. Start again from your app.');
     this.assertSameBrowser(req, txn, false);
     const clearCookie = { 'set-cookie': `${this.cookieName}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${this.secure ? '; Secure' : ''}` };
     const toClient = (params: Record<string, string>) => {

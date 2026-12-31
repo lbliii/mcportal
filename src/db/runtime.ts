@@ -4,12 +4,13 @@
  * Every state transition is atomic across replicas and bounded by expiry.
  */
 import { randomUUID } from 'node:crypto';
+import { sha256Hex } from '../lib/ids.ts';
 import type { OAuthCode, OAuthTxn, PendingAuthStore } from '../auth/pending.ts';
 import { DAY_MS, DEFAULT_LIMITS, MINUTE_MS, type BudgetLimits, type BudgetSnapshot, type BudgetStore, type BudgetVerdict } from '../lib/budget.ts';
 import type { RateLimitStore, RateLimiterFactory } from '../lib/rate-limit.ts';
 import { transaction, type Queryable } from './schema.ts';
 
-/** Postgres-backed pending OAuth sign-ins, GitHub states, and single-use codes. */
+/** Postgres-backed pending OAuth sign-ins, GitHub states, and single-use codes. Keys are SHA-256 hashes. */
 export class PgPendingAuthStore implements PendingAuthStore {
   private db: Queryable;
 
@@ -21,14 +22,14 @@ export class PgPendingAuthStore implements PendingAuthStore {
     await this.db.query(
       `INSERT INTO mcportal_oauth_pending (kind, id, data, expires_at) VALUES ('txn', $1, $2::jsonb, $3)
        ON CONFLICT (kind, id) DO UPDATE SET data = EXCLUDED.data, expires_at = EXCLUDED.expires_at`,
-      [id, JSON.stringify(txn), new Date(txn.expiresAt).toISOString()],
+      [sha256Hex(id), JSON.stringify(txn), new Date(txn.expiresAt).toISOString()],
     );
   }
 
   async getTxn(id: string, now: number): Promise<OAuthTxn | undefined> {
     const { rows } = await this.db.query<{ data: OAuthTxn }>(
       `SELECT data FROM mcportal_oauth_pending WHERE kind = 'txn' AND id = $1 AND expires_at > $2`,
-      [id, new Date(now).toISOString()],
+      [sha256Hex(id), new Date(now).toISOString()],
     );
     return rows[0]?.data;
   }
@@ -39,7 +40,7 @@ export class PgPendingAuthStore implements PendingAuthStore {
          SET data = jsonb_set(data, '{decided}', 'true'::jsonb)
        WHERE kind = 'txn' AND id = $1 AND expires_at > $2 AND COALESCE((data->>'decided')::boolean, false) = false
        RETURNING data`,
-      [id, new Date(now).toISOString()],
+      [sha256Hex(id), new Date(now).toISOString()],
     );
     return rows[0]?.data;
   }
@@ -52,26 +53,21 @@ export class PgPendingAuthStore implements PendingAuthStore {
     await this.db.query(
       `INSERT INTO mcportal_oauth_pending (kind, id, data, expires_at) VALUES ('gh_state', $1, $2::jsonb, $3)
        ON CONFLICT (kind, id) DO UPDATE SET data = EXCLUDED.data, expires_at = EXCLUDED.expires_at`,
-      [ghState, JSON.stringify({ txnId }), new Date(expiresAt).toISOString()],
+      [sha256Hex(ghState), JSON.stringify({ txnId: sha256Hex(txnId) }), new Date(expiresAt).toISOString()],
     );
   }
 
-  async consumeGithubState(ghState: string, now: number): Promise<string | undefined> {
-    const { rows } = await this.db.query<{ data: { txnId?: string } }>(
-      `DELETE FROM mcportal_oauth_pending
-       WHERE kind = 'gh_state' AND id = $1 AND expires_at > $2
-       RETURNING data`,
-      [ghState, new Date(now).toISOString()],
-    );
-    return rows[0]?.data?.txnId;
-  }
-
-  async consumeTxn(id: string, now: number): Promise<OAuthTxn | undefined> {
+  async consumeCallback(ghState: string, now: number): Promise<OAuthTxn | undefined> {
     const { rows } = await this.db.query<{ data: OAuthTxn }>(
-      `DELETE FROM mcportal_oauth_pending
-       WHERE kind = 'txn' AND id = $1 AND expires_at > $2
-       RETURNING data`,
-      [id, new Date(now).toISOString()],
+      `WITH state AS (
+        DELETE FROM mcportal_oauth_pending
+        WHERE kind = 'gh_state' AND id = $1 AND expires_at > $2
+        RETURNING data
+      )
+      DELETE FROM mcportal_oauth_pending
+      WHERE kind = 'txn' AND id IN (SELECT data->>'txnId' FROM state) AND expires_at > $2
+      RETURNING data`,
+      [sha256Hex(ghState), new Date(now).toISOString()],
     );
     return rows[0]?.data;
   }
@@ -80,7 +76,7 @@ export class PgPendingAuthStore implements PendingAuthStore {
     await this.db.query(
       `INSERT INTO mcportal_oauth_pending (kind, id, data, expires_at) VALUES ('code', $1, $2::jsonb, $3)
        ON CONFLICT (kind, id) DO UPDATE SET data = EXCLUDED.data, expires_at = EXCLUDED.expires_at`,
-      [code, JSON.stringify(record), new Date(record.expiresAt).toISOString()],
+      [sha256Hex(code), JSON.stringify(record), new Date(record.expiresAt).toISOString()],
     );
   }
 
@@ -89,7 +85,7 @@ export class PgPendingAuthStore implements PendingAuthStore {
       `DELETE FROM mcportal_oauth_pending
        WHERE kind = 'code' AND id = $1 AND expires_at > $2
        RETURNING data`,
-      [code, new Date(now).toISOString()],
+      [sha256Hex(code), new Date(now).toISOString()],
     );
     return rows[0]?.data;
   }
@@ -118,7 +114,6 @@ export class PgUsageBudget implements BudgetStore {
 
   async take(userId: string, cost: number): Promise<BudgetVerdict> {
     const now = this.now();
-    const nowIso = new Date(now).toISOString();
     return transaction(this.db, async (tx) => {
       // Lock in fixed order (global, then user) so concurrent transactions never deadlock.
       await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, ['budget:global']);
@@ -154,7 +149,6 @@ export class PgUsageBudget implements BudgetStore {
       await upsert('global', '*', g.used + cost, g.resetAt);
       await upsert('day', userId, d.used + cost, d.resetAt);
       await upsert('minute', userId, m.used + cost, m.resetAt);
-      void nowIso;
       return { ok: true };
     });
   }
@@ -217,7 +211,7 @@ export class PgRateLimiter implements RateLimitStore {
          SET count = CASE WHEN mcportal_rate_limits.reset_at <= $4 THEN 1 ELSE mcportal_rate_limits.count + 1 END,
              reset_at = CASE WHEN mcportal_rate_limits.reset_at <= $4 THEN $3 ELSE mcportal_rate_limits.reset_at END
        RETURNING count`,
-      [this.bucket, key, nextResetIso, nowIso],
+      [this.bucket, sha256Hex(key), nextResetIso, nowIso],
     );
     return Number(rows[0]?.count ?? 0) <= this.limit;
   }

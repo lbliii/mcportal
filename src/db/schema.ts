@@ -141,7 +141,7 @@ export async function ensureSchema(db: Queryable): Promise<void> {
   await db.query(`UPDATE mcportal_shares SET root_id = data->'reblogOf'->>'root' WHERE root_id IS NULL AND data ? 'reblogOf'`);
   await db.query(`CREATE INDEX IF NOT EXISTS mcportal_shares_root_created ON mcportal_shares (root_id, created_at DESC) WHERE root_id IS NOT NULL`);
   await db.query(`CREATE UNIQUE INDEX IF NOT EXISTS mcportal_shares_one_reblog ON mcportal_shares (account_id, root_id) WHERE root_id IS NOT NULL`);
-  // v9: multi-instance runtime state (pending OAuth sign-ins/codes, shared usage budgets, rate limiters, worker leases).
+  // v12: multi-instance runtime state (pending OAuth sign-ins/codes, shared usage budgets, rate limiters, worker leases).
   await db.query(`CREATE TABLE IF NOT EXISTS mcportal_oauth_pending (
     kind text NOT NULL,
     id text NOT NULL,
