@@ -11,6 +11,7 @@ import { COMPATIBILITY_PATH, compatibilityMetadata } from './link/compatibility.
  */
 import { StoreWatches } from './store-watches.ts';
 import { FileWatchStore, type WatchStore } from './watches.ts';
+import { performance } from 'node:perf_hooks';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { OAuthServer } from './auth/oauth.ts';
 import { AuthStore, fileAuthPersistence, type AuthPersistence } from './auth/store.ts';
@@ -243,6 +244,7 @@ function hostnameOf(hostHeader: string | undefined): string | undefined {
 
 export function createApp(config: AppConfig, deps: AppDeps): Server {
   const log = deps.log ?? loggerFromEnv();
+  const publicIsHttps = new URL(config.publicUrl).protocol === 'https:';
   const requestActors = new WeakMap<IncomingMessage, LogFields>();
   // Normally passed in by server.ts; otherwise accounts.json next to the other data, bootstrapped from the env.
   const accounts = deps.accounts ?? new Accounts(fileAuthPersistence(config.dataDir, 'accounts.json'), bootstrapFromEnv(process.env, config.allowedGithubUsers), deps.now);
@@ -491,9 +493,9 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
   const server = createServer((req, res) => {
     const id = requestId();
     const reqLog = log.child({ req: id, ...userAgentLogFields(req.headers['user-agent']) });
-    const started = Date.now();
+    const started = performance.now();
     res.setHeader('x-request-id', id);
-    if (new URL(config.publicUrl).protocol === 'https:') res.setHeader('strict-transport-security', 'max-age=31536000');
+    if (publicIsHttps) res.setHeader('strict-transport-security', 'max-age=31536000');
     let url: URL;
     try {
       url = new URL(req.url ?? '/', 'http://placeholder');
@@ -501,14 +503,16 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
       return sendError(res, 400, 'bad_request', 'Bad request');
     }
     res.on('finish', () => {
-      const ms = Date.now() - started;
+      const ms = Math.round(performance.now() - started);
       // Routine discovery 401s/404s stay quiet; slow requests and server failures remain visible.
       const level = res.statusCode >= 500 ? 'error' : ms >= 5_000 ? 'warn' : 'debug';
       reqLog.child(requestActors.get(req) ?? {})[level]('http.request', { method: req.method, path: loggablePath(url.pathname), status: res.statusCode, ms });
     });
     route(req, res, url, reqLog).catch((error) => {
       reqLog.error('http.crashed', { method: req.method, path: loggablePath(url.pathname), error: errorStack(error) });
-      send(res, 500, JSON.stringify(rpcError(null, RPC.internal, `Internal error (reference ${id})`)));
+      // A failure after the response started can't send a 500; close the connection instead.
+      if (!res.headersSent) send(res, 500, JSON.stringify(rpcError(null, RPC.internal, `Internal error (reference ${id})`)));
+      else res.destroy();
     });
   });
   server.on('clientError', (_error, socket) => {

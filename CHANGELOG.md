@@ -6,6 +6,9 @@
 - Check browser `Origin` headers on `/mcp` and `/api/*` strictly: parse them as origins, refuse plain-http origins for the public host on an HTTPS deployment, and refuse `null` or origins with a path, query, fragment or credentials. Send the CORS headers on state API responses, `/api/*` preflights, and `/mcp` 405, 400 and 413 responses.
 
 ### Operations
+- Parse the public URL once at startup, time requests with a monotonic clock, close the connection instead of answering when a handler fails after the response started, and reject JSON-RPC requests whose `params` is not an object.
+
+### Operations
 - Support multiple hosted instances with Postgres by sharing pending sign-ins, usage budgets, rate limits and watch-worker leases (database schema v12, created at startup). Watch-worker leases renew during a pass and prevent writes after a lease is lost; startup migrations are serialized.
 - Add user counts, cache hit rate and fetch and tool latency percentiles to the admin page.
 - Respect the host's safe-area insets in the fullscreen room view.
