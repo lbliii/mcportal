@@ -216,6 +216,22 @@ function loggablePath(pathname: string): string {
   return pathname.split('/').map((seg) => (seg.length >= 16 ? ':token' : seg)).join('/').slice(0, 120);
 }
 
+/**
+ * A browser Origin is exactly scheme://host[:port]. Anything else (the opaque "null",
+ * a path, query, fragment or credentials) is not an origin and is refused.
+ */
+function parseOrigin(origin: string): URL | undefined {
+  let parsed: URL;
+  try {
+    parsed = new URL(origin);
+  } catch {
+    return undefined;
+  }
+  if (parsed.origin !== origin) return undefined;
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+  return parsed;
+}
+
 function hostnameOf(hostHeader: string | undefined): string | undefined {
   if (!hostHeader) return undefined;
   try {
@@ -314,8 +330,8 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
    *   GET  /api/v1/export   an export, any format (?format=), as the export_data tool builds it
    *   POST /api/v1/import   add an MCPortal export (JSON body), as the account page's import does
    */
-  async function stateApi(req: IncomingMessage, res: ServerResponse, url: URL, reqLog: Logger): Promise<void> {
-    const server = { 'mcportal-server': SERVER_INFO.version };
+  async function stateApi(req: IncomingMessage, res: ServerResponse, url: URL, reqLog: Logger, cors: Record<string, string>): Promise<void> {
+    const server = { 'mcportal-server': SERVER_INFO.version, ...cors };
     const json = (status: number, body: unknown, extra: Record<string, string> = {}) => send(res, status, JSON.stringify(body), 'application/json', { ...server, ...extra });
     const want = url.pathname === API_EXPORT_PATH ? 'GET' : 'POST';
     if (req.method !== want) return json(405, { error: 'method_not_allowed', error_description: `Use ${want}` }, { allow: want });
@@ -370,6 +386,22 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
     return json(200, { results });
   }
 
+  const publicIsHttps = new URL(config.publicUrl).protocol === 'https:';
+
+  /**
+   * An Origin is allowed when it is listed in allowedOrigins, or when its host is an
+   * allowed host and, on an HTTPS deployment, it uses https. A plain-http origin for
+   * the public host is a different, downgraded origin and is refused.
+   */
+  function originAllowed(origin: string): boolean {
+    const parsed = parseOrigin(origin);
+    if (!parsed) return false;
+    if (config.allowedOrigins.includes(origin)) return true;
+    if (publicIsHttps && parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return config.allowedHosts.includes(host);
+  }
+
   async function route(req: IncomingMessage, res: ServerResponse, url: URL, reqLog: Logger): Promise<void> {
     const hostname = hostnameOf(req.headers.host);
     // Health checks come from the platform with its own Host header.
@@ -386,8 +418,7 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
     const origin = req.headers.origin;
     let mcpCors: Record<string, string> = {};
     if (origin && (url.pathname === '/mcp' || url.pathname.startsWith('/api/'))) {
-      const originHost = hostnameOf(origin.replace(/^[a-z]+:\/\//i, ''));
-      if (!config.allowedOrigins.includes(origin) && !(originHost && config.allowedHosts.includes(originHost))) {
+      if (!originAllowed(origin)) {
         return send(res, 403, JSON.stringify(rpcError(null, RPC.invalidRequest, 'Origin not allowed')));
       }
       mcpCors = {
@@ -397,7 +428,7 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
         vary: 'Origin',
       };
     }
-    if (req.method === 'OPTIONS' && url.pathname === '/mcp') {
+    if (req.method === 'OPTIONS' && (url.pathname === '/mcp' || url.pathname.startsWith('/api/'))) {
       res.writeHead(204, mcpCors);
       res.end();
       return;
@@ -422,11 +453,12 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
       });
     }
 
-    if (url.pathname === API_PATH || url.pathname === API_EXPORT_PATH || url.pathname === API_IMPORT_PATH) return stateApi(req, res, url, reqLog);
+    if (url.pathname === API_PATH || url.pathname === API_EXPORT_PATH || url.pathname === API_IMPORT_PATH) return stateApi(req, res, url, reqLog, mcpCors);
     if (url.pathname !== '/mcp') {
       if (req.method === 'GET' && !url.pathname.startsWith('/api/') && req.headers.accept?.includes('text/html')) {
         return sendHtml(res, 404, page('Page not found', '<p>This doorway does not lead to a page.</p><p><a class="button primary" href="/">Go to MCPortal</a></p>', { door: 'shut', kicker: 'Lost in the ether' }));
       }
+      for (const [k, v] of Object.entries(mcpCors)) res.setHeader(k, v);
       return sendError(res, 404, 'not_found', 'Not found');
     }
     const userId = await authenticate(req);
@@ -436,7 +468,7 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
     }
     if (req.method !== 'POST') {
       // Stateless server: no server-initiated SSE stream and no sessions to delete.
-      return send(res, 405, JSON.stringify(rpcError(null, RPC.invalidRequest, 'Method not allowed')), 'application/json', { allow: 'POST' });
+      return send(res, 405, JSON.stringify(rpcError(null, RPC.invalidRequest, 'Method not allowed')), 'application/json', { allow: 'POST', ...mcpCors });
     }
     let payload: unknown;
     try {
@@ -444,7 +476,7 @@ export function createApp(config: AppConfig, deps: AppDeps): Server {
     } catch (error) {
       const tooLarge = errorCode(error) === 'limit_exceeded';
       // An unread body stays on the socket: close it, so a reused connection can't read it as the next request.
-      return send(res, tooLarge ? 413 : 400, JSON.stringify(rpcError(null, RPC.parseError, tooLarge ? 'Body too large' : 'Parse error')), 'application/json', tooLarge ? { connection: 'close' } : {});
+      return send(res, tooLarge ? 413 : 400, JSON.stringify(rpcError(null, RPC.parseError, tooLarge ? 'Body too large' : 'Parse error')), 'application/json', { ...(tooLarge ? { connection: 'close' } : {}), ...mcpCors });
     }
     const local = deps.session && !oauth && !config.staticToken && config.allowUnauthenticated && isLoopbackHost(config.host);
     const response = await handlePayload(payload, local ? { ...(await deps.session!.context()), log: reqLog } : context(userId, reqLog));
