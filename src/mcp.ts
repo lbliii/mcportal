@@ -185,6 +185,7 @@ export async function handleMessage(message: unknown, ctx: ToolContext): Promise
   if (typeof message !== 'object' || message === null || (message as JsonRpcRequest).jsonrpc !== '2.0') {
     return rpcError(null, RPC.invalidRequest, 'Invalid JSON-RPC message');
   }
+  if (Array.isArray(message)) return rpcError(null, RPC.invalidRequest, 'Invalid JSON-RPC message');
   const req = message as JsonRpcRequest;
   const isNotification = req.id === undefined;
   if (typeof req.method !== 'string') {
@@ -192,6 +193,9 @@ export async function handleMessage(message: unknown, ctx: ToolContext): Promise
     return isNotification ? null : rpcError(req.id, RPC.invalidRequest, 'Missing method');
   }
   if (isNotification) return null;
+  if (req.params !== undefined && (typeof req.params !== 'object' || req.params === null || Array.isArray(req.params))) {
+    return rpcError(req.id, RPC.invalidRequest, 'params must be an object');
+  }
   const params = req.params ?? {};
 
   switch (req.method) {
